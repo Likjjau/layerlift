@@ -4,6 +4,7 @@ import sys
 from pathlib import Path
 
 from .core import decompose, load_rgba, write_pack
+from .live2d import seed_template
 
 
 def main(argv=None) -> int:
@@ -15,18 +16,57 @@ def main(argv=None) -> int:
     ap.add_argument("--seed-mode", choices=["grow", "watershed"], default="grow",
                     help="watershed: assign every pixel to a seed part (painterly art / "
                          "non-transparent scenes; seed the background too)")
+    ap.add_argument("--preset", choices=["live2d19"],
+                    help="live2d19: 19-layer standard seed template anchored on "
+                         "--face-box, run as watershed (background/accessory seeds "
+                         "only on opaque scenes)")
+    ap.add_argument("--face-box", help="x0,y0,x1,y1 face box for --preset live2d19 "
+                                       "(default: centred portrait estimate)")
+    ap.add_argument("--template-out",
+                    help="write the live2d19 seed template JSON here and exit, "
+                         "so points can be nudged onto the actual features")
+    ap.add_argument("--refine19", action="store_true",
+                    help="refine coarse parts toward the 19-layer standard "
+                         "(eyes/brows left-right, brow/nose/mouth from face, "
+                         "front hair in 3 clusters)")
     ap.add_argument("--drop", default="",
                     help="comma-separated part names to drop after segmentation, "
                          "e.g. --drop background for a transparent cutout")
     ap.add_argument("--parts", type=int, default=16)
     ap.add_argument("--colors", type=int, default=14)
     ap.add_argument("--bleed", type=int, default=14, help="occlusion-completion reach in px")
+    ap.add_argument("--no-edge-refine", action="store_true",
+                    help="keep hard mask edges (default: guided-filter soft alpha)")
     args = ap.parse_args(argv)
     try:
         rgba = load_rgba(args.image)
+        h, w = rgba.shape[:2]
+        opaque_scene = float((rgba[..., 3] > 16).mean()) > 0.98
+        face_box = None
+        if args.face_box:
+            face_box = [float(v) for v in args.face_box.split(",")]
+            if len(face_box) != 4:
+                raise ValueError("--face-box needs x0,y0,x1,y1")
+        if args.template_out:
+            template = seed_template(w, h, face_box,
+                                     include_background=opaque_scene)
+            Path(args.template_out).write_text(
+                json.dumps(template, indent=1, ensure_ascii=False))
+            print(f"{len(template)}-part live2d19 seed template -> {args.template_out}")
+            print("nudge points onto the features, then: "
+                  f"layerlift {args.image} --seeds {args.template_out} "
+                  "--seed-mode watershed")
+            return 0
         seeds = json.loads(Path(args.seeds).read_text()) if args.seeds else None
+        seed_mode = args.seed_mode
+        if args.preset == "live2d19" and not seeds:
+            seeds = seed_template(w, h, face_box,
+                                  include_background=opaque_scene)
+            seed_mode = "watershed"
         parts = decompose(rgba, seeds=seeds, bleed=args.bleed,
-                          seed_mode=args.seed_mode,
+                          seed_mode=seed_mode,
+                          edge_refine=not args.no_edge_refine,
+                          live2d19=args.refine19 or args.preset == "live2d19",
                           drop=[d for d in args.drop.split(",") if d],
                           **({} if seeds else {"max_parts": args.parts, "colors": args.colors}))
         man = write_pack(parts, rgba, Path(args.out))
@@ -36,7 +76,10 @@ def main(argv=None) -> int:
     for p in man["parts"]:
         print(f"{p['order_back_to_front']:02d} {p['name']:<16} original {p['original_px']:>7}px"
               f"  completed {p['completed_px']:>6}px ({p['completed_pct']}%, invented)")
-    print(f"\n{len(parts)} parts -> {args.out}/character.psd + parts/ + contact_sheet.png + manifest.json")
+    if man["missing_standard_parts"]:
+        print("missing standard parts: " + ", ".join(man["missing_standard_parts"]))
+    print(f"\n{len(parts)} parts -> {args.out}/character.psd + parts/ + contact_sheet.png"
+          " + manifest.json + parameters.json + character.physics3.json")
     return 0
 
 
