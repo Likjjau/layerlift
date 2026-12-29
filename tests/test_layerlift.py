@@ -87,3 +87,62 @@ def test_psd_merged_preview_matches_source(rgba, tmp_path):
     visible = rgba[..., 3] > 16
     same = (np.abs(canvas[visible].astype(int) - rgba[visible].astype(int)) <= 2).all(1)
     assert same.mean() > 0.97
+
+
+def test_watershed_partitions_every_pixel():
+    # painterly gradient scene, opaque: background + character seeds
+    h, w = 120, 160
+    yy, xx = np.mgrid[0:h, 0:w]
+    img = np.zeros((h, w, 4), np.uint8)
+    img[..., 0] = (xx * 255 // w)          # smooth sky gradient
+    img[..., 1] = 120 + yy // 2
+    img[..., 2] = 200 - yy // 2
+    img[..., 3] = 255
+    img[30:100, 60:110, :3] = (25, 25, 45)  # dark character block
+    img[45:70, 75:95, :3] = (245, 215, 195)  # face
+    seeds = [{"name": "background", "points": [[5, 5], [155, 5], [5, 115]]},
+             {"name": "hair", "points": [[70, 40], [100, 90]]},
+             {"name": "face", "points": [[85, 57]]}]
+    from layerlift import watershed_segment
+    parts = watershed_segment(img, seeds)
+    assert [p.name for p in parts] == ["background", "hair", "face"]
+    covered = sum(p.original_px for p in parts)
+    assert covered == h * w                      # no rest fragment
+    face = parts[2]
+    assert face.mask[57, 85] and not face.mask[5, 5]
+    # drop background -> transparent cutout parts only
+    cut = decompose(img, seeds=seeds, seed_mode="watershed",
+                    drop=["background"], bleed=6)
+    assert [p.name for p in cut] == ["hair", "face"]
+    assert cut[1].completed_px >= 0
+
+
+def test_auto_covers_all_and_resists_fragmentation():
+    # gradient-shaded character: clustering alone shatters this
+    h, w = 200, 160
+    yy, xx = np.mgrid[0:h, 0:w]
+    img = np.zeros((h, w, 4), np.uint8)
+    body = (xx > 30) & (xx < 130) & (yy > 20) & (yy < 190)
+    img[body, 0] = (40 + xx[body]) % 256
+    img[body, 1] = (60 + yy[body] // 2) % 256
+    img[body, 2] = 150
+    rng = np.random.default_rng(3)
+    noise = rng.integers(-14, 15, (h, w, 1))
+    img[..., :3] = np.clip(img[..., :3].astype(int) + noise, 0, 255)
+    img[body, 3] = 255
+    parts = auto_segment(img, max_parts=10, colors=14)
+    assert len(parts) <= 10
+    covered = sum(p.original_px for p in parts)
+    assert covered == int(body.sum())            # nothing dropped
+    assert min(p.original_px for p in parts) > 200  # no confetti parts
+
+
+def test_completion_colours_stay_bounded(rgba):
+    # regression: bool neighbour-count made diffusion sum instead of
+    # average, blowing completed pixels to white/cyan on real art
+    parts = decompose(rgba, seeds=SEEDS, bleed=18)
+    face = next(p for p in parts if p.name == "face")
+    done = face.rgba[face.completed_mask][:, :3].astype(int)
+    src = rgba[face.mask][:, :3].astype(int)
+    assert done.max() <= src.max() + 2
+    assert abs(done.mean() - src.mean()) < 40
