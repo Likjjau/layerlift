@@ -9,12 +9,13 @@ CPU only. No GPU, no API key, no model download, no paid service.**
 Existing routes are heavy: See-through needs ~12–16 GB VRAM, and the
 image-to-Live2D pipelines chain paid image APIs, a JVM rigging engine and
 Cubism Core. layerlift is the opposite trade: classical segmentation +
-diffusion occlusion-completion that runs anywhere in seconds, and is
+diffusion occlusion-completion that runs anywhere (seconds on flat art;
+~20 s measured on a detailed 1259×1259 painterly scene), and is
 honest about what it invents.
 
 现有方案都很重：See-through 要 12–16GB 显存，各种图生 Live2D 流水线要
 付费图像 API + JVM 绑骨引擎 + Cubism Core。layerlift 反过来：经典分割 +
-扩散遮挡补全，任何电脑几秒跑完，并且把「哪些像素是编的」写清楚。
+扩散遮挡补全，平涂角色图几秒跑完（2070×1128 细节图实测约 11 秒），并且把「哪些像素是编的」写清楚。
 
 ## Install / 安装
 
@@ -31,6 +32,10 @@ layerlift character.png -o out/
 
 # seed mode (precise): you click rough points per part, it grows regions
 layerlift character.png --seeds seeds.json -o out/
+
+# painterly art / non-transparent scene: seeded watershed assigns every
+# pixel to a part; seed the background too, drop it for a cutout
+layerlift scene.png --seeds seeds.json --seed-mode watershed --drop background -o out/
 ```
 
 `seeds.json`: `[{"name":"hair_front","points":[[240,105]]}, {"name":"face","points":[[240,235]]}, ...]`
@@ -45,8 +50,12 @@ Output / 输出：
 
 ## How it works / 原理
 
-1. **Segment** — auto: k-means colour clustering + connected components;
-   seed: region growing from your points. Original pixels are never altered.
+1. **Segment** — auto: k-means colour clustering + connected components
+   (majority smoothing + small/similar-region merging, so detailed art
+   does not shatter into confetti and coverage is 100%); seed: region
+   growing from your points; watershed: priority flood over the image
+   gradient from your markers, boundaries snap to colour edges and
+   every pixel lands in exactly one part. Original pixels are never altered.
 2. **Complete occlusions** — each part is extended *under* the parts drawn
    in front of it by diffusion fill, so moving it in Cubism does not reveal
    a hole. Completed pixels are counted and labelled in the manifest.
@@ -61,12 +70,19 @@ Output / 输出：
   not the artist's original. Check `completed_pct` per part.
 - **Auto naming is a heuristic** and will sometimes mislabel (front hair
   called "eyes"). Use seed mode when names/order matter — it is exact.
-- Works on **transparent-background, flat-colour-ish** illustrations.
-  Photographic shading, gradients and busy backgrounds split poorly.
+- Auto mode wants **transparent-background, flat-colour-ish** art.
+  Finished painterly illustrations and non-transparent scenes work via
+  watershed seeds (background as its own part) — measured on a
+  1259×1259 blue-tone swing illustration: clean cutout, 9 parts,
+  ~20 s. Subtle features in shadow (eyes under bangs) still split
+  approximately; check the contact sheet.
 - This makes the **parts**, not the rig: meshing, deformers and physics
   are still Cubism work. It gets you to the starting line in seconds,
   for free, on any laptop.
-- PSD channels are stored raw, so files are large (~10 MB at 480×640).
+- PSD channels are stored raw but cropped to each layer's bounding box.
+  Measured on a detailed 2070×1128 transparent banner (auto mode):
+  ~11 s end to end; detailed shading/text fragments into colour regions,
+  so seed mode is the route for finished illustrations.
 
 ## Demo / 演示
 
@@ -83,7 +99,7 @@ and smooth frame-to-frame change (no pops). Writes `layerlift_demo/demo.gif`.
 
 ```bash
 pip install pytest numpy Pillow
-python -m pytest tests/ -q   # 8 tests
+python -m pytest tests/ -q   # 11 tests
 ```
 
 MIT © Lik
