@@ -36,6 +36,15 @@ layerlift character.png --seeds seeds.json -o out/
 # painterly art / non-transparent scene: seeded watershed assigns every
 # pixel to a part; seed the background too, drop it for a cutout
 layerlift scene.png --seeds seeds.json --seed-mode watershed --drop background -o out/
+
+# 19-layer Live2D standard preset: seed template anchored on a face box
+# (eye_r/eye_l, brow_r/brow_l, nose, mouth_upper/lower, hair_side_r/l,
+# hair_front_01..03, ...; left/right is the character's own)
+layerlift scene.png --preset live2d19 --face-box 600,400,960,640 -o out/
+# dump the template, nudge points onto the actual features, rerun precise:
+layerlift scene.png --template-out seeds.json --face-box 600,400,960,640
+# or refine a coarse auto/seed split toward the 19 layers:
+layerlift character.png --refine19 -o out/
 ```
 
 `seeds.json`: `[{"name":"hair_front","points":[[240,105]]}, {"name":"face","points":[[240,235]]}, ...]`
@@ -46,20 +55,27 @@ Output / 输出：
 - `character.psd` — layered PSD, import into Cubism Editor / Photoshop / Krita
 - `parts/NN_name.png` — full-canvas aligned transparent parts
 - `contact_sheet.png` — all parts at a glance
-- `manifest.json` — per part: bbox, pivot, original vs **completed (invented)** pixels
+- `manifest.json` — per part: bbox, pivot, original vs **completed (invented)** pixels, plus `edge_px` invented anti-alias fringe and `missing_standard_parts`
+- `parameters.json` — standard 21-parameter plan (Angle/Eye/Brow/Mouth/Body/Breath/Hair), deformer hierarchy, per-part parameter bindings. A plan only: keyforms are Cubism work, no .moc3
+- `character.physics3.json` — physics draft, one pendulum group per hair mass (front lighter, back longer/heavier). Import and tune in Cubism; unverified in runtime
 
 ## How it works / 原理
 
 1. **Segment** — auto: k-means colour clustering + connected components
    (majority smoothing + small/similar-region merging, so detailed art
    does not shatter into confetti and coverage is 100%); seed: region
-   growing from your points; watershed: priority flood over the image
+   growing from your points; watershed: edge-snapping flood (squared gradient + seed colours; seeds may add `strokes` polylines, `radius` for thin parts, per-part `bleed`) over the image
    gradient from your markers, boundaries snap to colour edges and
-   every pixel lands in exactly one part. Original pixels are never altered.
+   every pixel lands in exactly one part. Original RGB is never altered.
 2. **Complete occlusions** — each part is extended *under* the parts drawn
    in front of it by diffusion fill, so moving it in Cubism does not reveal
    a hole. Completed pixels are counted and labelled in the manifest.
-3. **Export** — a pure-Python PSD writer (no psd-tools) emits the layer
+3. **Refine edges** — guided filter (pure numpy, painting as guide) turns
+   hard mask edges into soft alpha that follows painted edges instead of
+   stair-stepping; fringe colour comes from the part's own pixels
+   (decontamination, no neighbour halo), interior pixels untouched.
+   `--no-edge-refine` keeps hard edges. / 导向滤波软化边缘，贴画边不锯齿。
+4. **Export** — a pure-Python PSD writer (no psd-tools) emits the layer
    stack bottom-first, the order Cubism expects.
 
 ## Honest limits / 说清楚的局限
@@ -79,6 +95,15 @@ Output / 输出：
 - This makes the **parts**, not the rig: meshing, deformers and physics
   are still Cubism work. It gets you to the starting line in seconds,
   for free, on any laptop.
+- The `live2d19` preset is a **template**, not face detection: give it a
+  face box, and expect to nudge seeds (`--template-out`) on finished
+  illustrations. Measured preset-only on the 1259×1259 swing scene:
+  19 parts in ~32 s, recomposite mean error 0.08/255, no uncovered
+  pixels — but brow/mouth patches are skin where the painted feature
+  is too faint, and body/skirt boundaries are geometric. Hand-placed
+  seeds remain the precise route. `--refine19` carves brow/nose/mouth
+  from the face by anatomy fractions; carved patches are reassigned
+  original pixels, not recovered features.
 - PSD channels are stored raw but cropped to each layer's bounding box.
   Measured on a detailed 2070×1128 transparent banner (auto mode):
   ~11 s end to end; detailed shading/text fragments into colour regions,
@@ -99,7 +124,7 @@ and smooth frame-to-frame change (no pops). Writes `layerlift_demo/demo.gif`.
 
 ```bash
 pip install pytest numpy Pillow
-python -m pytest tests/ -q   # 11 tests
+python -m pytest tests/ -q   # 19 tests
 ```
 
 MIT © Lik
