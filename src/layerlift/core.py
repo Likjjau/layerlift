@@ -8,6 +8,7 @@ recovered originals.
 """
 from __future__ import annotations
 
+import heapq
 import json
 from collections import deque
 from dataclasses import dataclass, field
@@ -67,9 +68,13 @@ def _kmeans(pixels: np.ndarray, k: int, iters: int = 24, seed: int = 7):
 
 
 def _components(label_img: np.ndarray, valid: np.ndarray):
-    """Connected components within equal labels (4-connectivity, union-find)."""
+    """Connected components within equal labels (4-connectivity).
+
+    Run-length union-find: one node per horizontal run of equal label,
+    so detailed art costs runs, not pixels, in Python.
+    """
     h, w = label_img.shape
-    parent = np.arange(h * w)
+    parent = []
 
     def find(a):
         while parent[a] != a:
@@ -82,21 +87,50 @@ def _components(label_img: np.ndarray, valid: np.ndarray):
         if ra != rb:
             parent[rb] = ra
 
-    lab = label_img.ravel()
-    val = valid.ravel()
+    roots = np.full((h, w), -1, dtype=np.int64)
+    prev = []  # (x0, x1, label, run_id) for previous row
     for y in range(h):
-        row = y * w
-        for x in range(w):
-            i = row + x
-            if not val[i]:
-                continue
-            if x + 1 < w and val[i + 1] and lab[i + 1] == lab[i]:
-                union(i, i + 1)
-            if y + 1 < h and val[i + w] and lab[i + w] == lab[i]:
-                union(i, i + w)
-    roots = np.array([find(i) if val[i] else -1 for i in range(h * w)])
-    return roots.reshape(h, w)
-
+        row_valid = valid[y]
+        if not row_valid.any():
+            prev = []
+            continue
+        lab = label_img[y]
+        change = np.empty(w, bool)
+        change[0] = True
+        change[1:] = (lab[1:] != lab[:-1]) | (row_valid[1:] != row_valid[:-1])
+        starts = np.nonzero(change & row_valid)[0]
+        cur = []
+        for x0 in starts:
+            x1 = x0 + 1
+            while x1 < w and row_valid[x1] and lab[x1] == lab[x0]:
+                x1 += 1
+            rid = len(parent)
+            parent.append(rid)
+            roots[y, x0:x1] = rid
+            cur.append((int(x0), int(x1), lab[x0], rid))
+        i = j = 0
+        while i < len(prev) and j < len(cur):
+            px0, px1, plab, prid = prev[i]
+            cx0, cx1, clab, crid = cur[j]
+            if px1 <= cx0:
+                i += 1
+            elif cx1 <= px0:
+                j += 1
+            else:
+                if plab == clab:
+                    union(prid, crid)
+                if px1 < cx1:
+                    i += 1
+                elif cx1 < px1:
+                    j += 1
+                else:
+                    i += 1; j += 1
+        prev = cur
+    if parent:
+        lut = np.array([find(i) for i in range(len(parent))], dtype=np.int64)
+        m = roots >= 0
+        roots[m] = lut[roots[m]]
+    return roots
 
 _SEMANTIC = [  # (name, y-range fraction, test on mean rgb) -- heuristic only
     ("hair_back", (0.0, 0.45), lambda c: c.mean() < 110),
@@ -108,6 +142,101 @@ _SEMANTIC = [  # (name, y-range fraction, test on mean rgb) -- heuristic only
     ("legs", (0.7, 1.0), lambda c: c[0] > 160 and c[0] > c[2] + 20),
     ("shoes", (0.85, 1.0), lambda c: True),
 ]
+
+
+def _majority_smooth(label_img: np.ndarray, valid: np.ndarray, colors: int) -> np.ndarray:
+    """3x3 majority filter on cluster labels: kills single-pixel colour
+    speckle on painterly art before components are counted, which is
+    what used to fragment detailed illustrations into confetti parts."""
+    counts = np.zeros(label_img.shape + (colors,), np.int16)
+    padded = np.pad(label_img, 1, constant_values=-1)
+    for dy in range(3):
+        for dx in range(3):
+            nb = padded[dy:dy + label_img.shape[0], dx:dx + label_img.shape[1]]
+            for c in range(colors):
+                counts[..., c] += (nb == c)
+    out = label_img.copy()
+    out[valid] = counts[valid].argmax(1).astype(np.int32)
+    return out
+
+
+def _merge_small_and_similar(comp, rgba, alpha, max_parts, min_px, merge_dist=16.0):
+    """Merge tiny components into their longest-border neighbour and
+    merge adjacent components whose mean colours are near-identical
+    (gradient shading split by clustering).  Returns component ids
+    remapped so every opaque pixel belongs to a kept component --
+    coverage is 100%, nothing is silently dropped as confetti."""
+    ids, counts = np.unique(comp[alpha], return_counts=True)
+    size = dict(zip(ids.tolist(), counts.tolist()))
+    # adjacency border lengths between components
+    pairs = []
+    for a, b in ((comp[:, :-1], comp[:, 1:]), (comp[:-1], comp[1:])):
+        m = (a != b) & (a >= 0) & (b >= 0)
+        if m.any():
+            lo = np.minimum(a[m], b[m]); hi = np.maximum(a[m], b[m])
+            pairs.append(np.stack([lo, hi], 1))
+    border = {}
+    if pairs:
+        allp = np.concatenate(pairs)
+        uniq, cnt = np.unique(allp, axis=0, return_counts=True)
+        for (a, b), c in zip(uniq.tolist(), cnt.tolist()):
+            border.setdefault(a, []).append((c, b))
+            border.setdefault(b, []).append((c, a))
+    parent = {i: i for i in size}
+    def find(a):
+        while parent[a] != a:
+            parent[a] = parent[parent[a]]; a = parent[a]
+        return a
+    def union(a, b):
+        ra, rb = find(a), find(b)
+        if ra != rb:
+            if size[ra] < size[rb]:
+                ra, rb = rb, ra
+            parent[rb] = ra; size[ra] += size[rb]
+    # mean colours for similarity merges
+    flat = comp[alpha]; pix = rgba[alpha][:, :3].astype(np.float64)
+    means = {}
+    order = np.argsort(flat, kind="stable")
+    sorted_ids = flat[order]
+    bounds = np.searchsorted(sorted_ids, list(size.keys()))
+    keys = list(size.keys())
+    for i, cid in enumerate(keys):
+        lo = bounds[i]; hi = bounds[i + 1] if i + 1 < len(keys) else len(order)
+        if hi > lo:
+            means[cid] = pix[order[lo:hi]].mean(0)
+    for a, nbs in border.items():
+        for _, b in nbs:
+            if a in means and b in means and np.linalg.norm(means[a] - means[b]) <= merge_dist:
+                union(a, b)
+    # absorb small / excess components into longest-border neighbour
+    while True:
+        roots = {}
+        for i in size:
+            roots.setdefault(find(i), 0)
+        for r in roots:
+            roots[r] = size[r]
+        small = [r for r, sz in roots.items() if sz < min_px]
+        if not small and len(roots) <= max_parts:
+            break
+        if len(roots) <= 1:
+            break
+        victim = min(small or roots, key=lambda r: roots[r])
+        best, best_len = None, -1
+        for member in [i for i in size if find(i) == victim]:
+            for c, nb in border.get(member, []):
+                if find(nb) != victim and c > best_len:
+                    best, best_len = nb, c
+        if best is None:
+            break
+        union(victim, best)
+    lut = {i: find(i) for i in size}
+    remap = np.full(int(comp.max()) + 1, -1, np.int64)
+    for old, new in lut.items():
+        remap[old] = new
+    out = comp.copy()
+    m = comp >= 0
+    out[m] = remap[comp[m]]
+    return out
 
 
 def auto_segment(rgba: np.ndarray, max_parts: int = 16, colors: int = 14,
@@ -125,10 +254,12 @@ def auto_segment(rgba: np.ndarray, max_parts: int = 16, colors: int = 14,
     d = ((pixels[:, None, :] - centers[None]) ** 2).sum(-1)
     label_img = np.full(alpha.shape, -1, dtype=np.int32)
     label_img[alpha] = d.argmin(1)
+    label_img = _majority_smooth(label_img, alpha, colors)
     comp = _components(label_img, alpha)
+    comp = _merge_small_and_similar(comp, rgba, alpha, max_parts,
+                                     max(24, min_frac * alpha.sum()))
     ids, counts = np.unique(comp[alpha], return_counts=True)
-    keep = ids[counts >= max(24, min_frac * alpha.sum())]
-    keep = keep[np.argsort(-counts[np.isin(ids, keep)])][:max_parts]
+    keep = ids[np.argsort(-counts)]
     used, parts = {}, []
     for cid in keep:
         mask = comp == cid
@@ -192,13 +323,98 @@ def seed_segment(rgba: np.ndarray, seeds: list[dict], tol: float = 42.0) -> list
     return parts
 
 
+def watershed_segment(rgba: np.ndarray, seeds: list[dict],
+                      step_cost: float = 0.25) -> list[Part]:
+    """Seeded watershed: every opaque pixel is assigned to exactly one
+    seed part by priority flood over the image gradient, so boundaries
+    snap to the strongest colour edge between markers.
+
+    This is the route for finished, painterly illustrations and for
+    non-transparent scenes: give the background its own seed part
+    (``{"name": "background", ...}``), then drop it for a transparent
+    cutout or keep it as the back layer of the PSD.  Unlike region
+    growing it never leaves a giant unclaimed "rest" fragment, and
+    unlike colour clustering it does not shatter gradients.  Flood
+    cost is cumulative (gradient + ``step_cost`` per step): strong
+    edges still win, but inside a flat dark mass (hair touching a
+    dark coat) the nearer marker wins instead of whichever flood
+    happened to arrive first."""
+    alpha = rgba[..., 3] > 16
+    if not alpha.any():
+        raise ValueError("image has no opaque pixels")
+    h, w = alpha.shape
+    img = rgba[..., :3].astype(np.float32)
+    gx = np.zeros((h, w), np.float32); gy = np.zeros((h, w), np.float32)
+    gx[:, :-1] = np.linalg.norm(img[:, 1:] - img[:, :-1], axis=2)
+    gy[:-1] = np.linalg.norm(img[1:] - img[:-1], axis=2)
+    grad = np.maximum(gx, gy).ravel().tolist()
+    opaque = alpha.ravel().tolist()
+    labels = [-1] * (h * w)
+    dist = [float("inf")] * (h * w)
+    heap = []
+    for i, s in enumerate(seeds):
+        placed = 0
+        for x, y in s["points"]:
+            if 0 <= x < w and 0 <= y < h and alpha[y, x]:
+                idx = y * w + x
+                labels[idx] = i
+                dist[idx] = 0.0
+                heapq.heappush(heap, (0.0, idx))
+                placed += 1
+        if not placed:
+            raise ValueError(f"seed {s['name']!r} has no point on opaque pixels")
+    last_row = w * (h - 1)
+    while heap:
+        d, idx = heapq.heappop(heap)
+        if d > dist[idx]:
+            continue
+        li = labels[idx]; x = idx % w
+        for n in ((idx - 1) if x > 0 else -1,
+                  (idx + 1) if x < w - 1 else -1,
+                  (idx - w) if idx >= w else -1,
+                  (idx + w) if idx < last_row else -1):
+            if n >= 0 and opaque[n]:
+                nd = d + grad[n] + step_cost
+                if nd < dist[n]:
+                    dist[n] = nd
+                    labels[n] = li
+                    heapq.heappush(heap, (nd, n))
+    lab = np.array(labels, np.int32).reshape(h, w)
+    parts = []
+    for i, s in enumerate(seeds):
+        mask = lab == i
+        if mask.any():
+            parts.append(Part(s["name"], mask, np.zeros_like(rgba),
+                              np.zeros_like(mask)))
+    for i, p in enumerate(parts):
+        p.order = i
+    return parts
+
+
 # ------------------------------------------------------------------ completion
+
+def _shift(m: np.ndarray, dy: int, dx: int) -> np.ndarray:
+    """Shift without wraparound (np.roll leaked the opposite edge in)."""
+    out = np.zeros_like(m)
+    ys = slice(max(0, dy), m.shape[0] + min(0, dy))
+    xs = slice(max(0, dx), m.shape[1] + min(0, dx))
+    yt = slice(max(0, -dy), m.shape[0] + min(0, -dy))
+    xt = slice(max(0, -dx), m.shape[1] + min(0, -dx))
+    out[ys, xs] = m[yt, xt]
+    return out
+
 
 def _dilate(mask: np.ndarray, px: int) -> np.ndarray:
     m = mask.copy()
     for _ in range(px):
-        m = m | np.roll(m, 1, 0) | np.roll(m, -1, 0) | np.roll(m, 1, 1) | np.roll(m, -1, 1)
-        m[0, :] = m[-1, :] = m[:, 0] = m[:, -1] = False
+        m = m | _shift(m, 1, 0) | _shift(m, -1, 0) | _shift(m, 0, 1) | _shift(m, 0, -1)
+    return m
+
+
+def _erode(mask: np.ndarray, px: int) -> np.ndarray:
+    m = mask.copy()
+    for _ in range(px):
+        m = m & _shift(m, 1, 0) & _shift(m, -1, 0) & _shift(m, 0, 1) & _shift(m, 0, -1)
     return m
 
 
@@ -209,37 +425,79 @@ def complete_part(rgba: np.ndarray, part: Part, front_masks: list[np.ndarray],
     The grown area is invented -- an approximation so the part does not
     show a hole when it moves in Cubism.  Recorded in completed_mask.
     """
-    under = np.zeros_like(part.mask)
-    for fm in front_masks:
-        under |= fm
-    grow_zone = _dilate(part.mask, bleed) & under & ~part.mask
     layer = np.zeros_like(rgba)
     layer[part.mask] = rgba[part.mask]
+    ys, xs = np.nonzero(part.mask)
+    if len(xs) == 0 or not front_masks:
+        part.rgba = layer
+        return
+    pad = bleed + 2
+    y0, y1 = max(0, ys.min() - pad), min(rgba.shape[0], ys.max() + pad + 1)
+    x0, x1 = max(0, xs.min() - pad), min(rgba.shape[1], xs.max() + pad + 1)
+    mask_c = part.mask[y0:y1, x0:x1]
+    under = np.zeros_like(mask_c)
+    for fm in front_masks:
+        under |= fm[y0:y1, x0:x1]
+    grow_zone = _dilate(mask_c, bleed) & under & ~mask_c
+    # opening removes thin spikes where the front part is hair strands:
+    # without it the completed area grows comb-teeth along strand gaps
+    grow_zone = _dilate(_erode(grow_zone, 2), 2) & under & ~mask_c
     if grow_zone.any():
-        known = part.mask.copy()
-        fill = rgba[..., :3].astype(np.float64).copy()
+        known = mask_c.copy()
+        fill = rgba[y0:y1, x0:x1, :3].astype(np.float64).copy()
         fill[~known] = 0
         target = grow_zone
         for _ in range(iters):
-            acc = (np.roll(fill, 1, 0) + np.roll(fill, -1, 0)
-                   + np.roll(fill, 1, 1) + np.roll(fill, -1, 1))
-            cnt = (np.roll(known, 1, 0) + np.roll(known, -1, 0)
-                   + np.roll(known, 1, 1) + np.roll(known, -1, 1))
+            acc = (_shift(fill, 1, 0) + _shift(fill, -1, 0)
+                   + _shift(fill, 0, 1) + _shift(fill, 0, -1))
+            # astype: bool+bool stays bool in numpy, which silently
+            # turned the average into a sum and blew colours to white
+            cnt = (_shift(known, 1, 0).astype(np.int16)
+                   + _shift(known, -1, 0) + _shift(known, 0, 1)
+                   + _shift(known, 0, -1))
             new = target & ~known & (cnt > 0)
             if not new.any():
                 break
             fill[new] = acc[new] / cnt[new][:, None]
             known |= new
         done = target & known
-        layer[done, :3] = np.clip(fill[done], 0, 255).astype(np.uint8)
-        layer[done, 3] = 255
-        part.completed_mask = done
+        # smooth the invented area: raw diffusion front leaves streaks
+        # along strand channels, visible as a striped halo when the
+        # front part moves.  Jacobi averaging, original pixels fixed.
+        solid = known  # original + completed; outside stays excluded
+        for _ in range(40):
+            cnt = (_shift(solid, 1, 0).astype(np.int16)
+                   + _shift(solid, -1, 0) + _shift(solid, 0, 1)
+                   + _shift(solid, 0, -1))
+            avg = (_shift(fill, 1, 0) + _shift(fill, -1, 0)
+                   + _shift(fill, 0, 1) + _shift(fill, 0, -1)) \
+                / np.maximum(cnt, 1)[..., None]
+            fill[done] = avg[done]
+        sub = layer[y0:y1, x0:x1]
+        sub[done, :3] = np.clip(fill[done], 0, 255).astype(np.uint8)
+        sub[done, 3] = 255
+        completed = np.zeros_like(part.mask)
+        completed[y0:y1, x0:x1] = done
+        part.completed_mask = completed
     part.rgba = layer
 
-
-def decompose(rgba: np.ndarray, seeds=None, bleed: int = 14, **kw) -> list[Part]:
-    parts = seed_segment(rgba, seeds, **{k: v for k, v in kw.items() if k == "tol"}) \
-        if seeds else auto_segment(rgba, **kw)
+def decompose(rgba: np.ndarray, seeds=None, bleed: int = 14,
+              seed_mode: str = "grow", drop=(), **kw) -> list[Part]:
+    """Segment + occlusion-complete.  ``drop`` names parts to remove
+    after segmentation (e.g. a watershed ``background`` part, leaving
+    a transparent character cutout); completion of the remaining
+    parts still only extends under parts in front of them."""
+    if seeds and seed_mode == "watershed":
+        parts = watershed_segment(rgba, seeds)
+    elif seeds:
+        parts = seed_segment(rgba, seeds,
+                             **{k: v for k, v in kw.items() if k == "tol"})
+    else:
+        parts = auto_segment(rgba, **kw)
+    if drop:
+        parts = [p for p in parts if p.name not in set(drop)]
+    for i, p in enumerate(parts):
+        p.order = i
     for i, p in enumerate(parts):
         complete_part(rgba, p, [q.mask for q in parts[i + 1:]], bleed=bleed)
     return parts
@@ -272,7 +530,8 @@ def write_pack(parts: list[Part], rgba: np.ndarray, out: Path) -> dict:
     tw, th = 220, 220
     sheet = Image.new("RGB", (cols * tw, rows * th), (32, 32, 38))
     for i, p in enumerate(parts):
-        im = Image.fromarray(p.rgba)
+        bx0, by0, bx1, by1 = p.bbox()
+        im = Image.fromarray(p.rgba[by0:by1, bx0:bx1]) if bx1 > bx0 and by1 > by0 else Image.fromarray(p.rgba)
         im.thumbnail((tw - 8, th - 8))
         sheet.paste(im, ((i % cols) * tw + 4, (i // cols) * th + 4), im)
     sheet.save(out / "contact_sheet.png")

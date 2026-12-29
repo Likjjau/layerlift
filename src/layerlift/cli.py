@@ -12,6 +12,12 @@ def main(argv=None) -> int:
     ap.add_argument("image")
     ap.add_argument("-o", "--out", default="layerlift_out")
     ap.add_argument("--seeds", help="JSON seed file [{name, points:[[x,y],...]}] for precise splitting")
+    ap.add_argument("--seed-mode", choices=["grow", "watershed"], default="grow",
+                    help="watershed: assign every pixel to a seed part (painterly art / "
+                         "non-transparent scenes; seed the background too)")
+    ap.add_argument("--drop", default="",
+                    help="comma-separated part names to drop after segmentation, "
+                         "e.g. --drop background for a transparent cutout")
     ap.add_argument("--parts", type=int, default=16)
     ap.add_argument("--colors", type=int, default=14)
     ap.add_argument("--bleed", type=int, default=14, help="occlusion-completion reach in px")
@@ -20,6 +26,8 @@ def main(argv=None) -> int:
         rgba = load_rgba(args.image)
         seeds = json.loads(Path(args.seeds).read_text()) if args.seeds else None
         parts = decompose(rgba, seeds=seeds, bleed=args.bleed,
+                          seed_mode=args.seed_mode,
+                          drop=[d for d in args.drop.split(",") if d],
                           **({} if seeds else {"max_parts": args.parts, "colors": args.colors}))
         man = write_pack(parts, rgba, Path(args.out))
     except (ValueError, FileNotFoundError) as e:
