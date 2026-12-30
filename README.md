@@ -38,12 +38,18 @@ layerlift character.png --seeds seeds.json -o out/
 layerlift scene.png --seeds seeds.json --seed-mode watershed --drop background -o out/
 
 # 19-layer Live2D standard preset: seed template anchored on a face box
-# (eye_r/eye_l, brow_r/brow_l, nose, mouth_upper/lower, hair_side_r/l,
+# (eye_r/eye_l, brow_r/brow_l, hair_side_r/l,
 # hair_front_01..03, ...; left/right is the character's own)
 layerlift scene.png --preset live2d19 --face-box 600,400,960,640 -o out/
 # + blink.gif demo (ParamEye*Open cycle: upper lash travels down
 # over squashing white/iris -- check the eye split before rigging)
 layerlift scene.png --preset live2d19 --face-box 600,400,960,640 --blink -o out/
+# + mouth.gif demo (ParamMouthOpenY 0 -> 0.5 -> 1 keyforms; only
+# moves when a mouth layer was split -- see below)
+layerlift scene.png --preset live2d19 --face-box 600,400,960,640 --mouth -o out/
+# + sway.gif: seamless 2s puppet-pin pingpong loop (AE-tutorial style:
+# root pin fixed, hair strands lag + bend root->tip, skirt hem ripple)
+layerlift scene.png --preset live2d19 --face-box 600,400,960,640 --sway -o out/
 # dump the template, nudge points onto the actual features, rerun precise:
 layerlift scene.png --template-out seeds.json --face-box 600,400,960,640
 # or refine a coarse auto/seed split toward the 19 layers:
@@ -59,8 +65,10 @@ Output / 输出：
 - `parts/NN_name.png` — full-canvas aligned transparent parts
 - `contact_sheet.png` — all parts at a glance
 - `manifest.json` — per part: bbox, pivot, original vs **completed (invented)** pixels, plus `edge_px` invented anti-alias fringe and `missing_standard_parts`
-- `parameters.json` — standard 21-parameter plan (Angle/Eye/Brow/Mouth/Body/Breath/Hair), deformer hierarchy, per-part parameter bindings, plus a `blink_plan` (EyeBlink group, iris→white clipping pairs, keyform notes). A plan only: keyforms are Cubism work, no .moc3
-- eyes split into `eye_r/l_white` + `eye_r/l_iris` + `eye_r/l_lash_upper/lower` (25 parts total on the swing scene) so a blink keyform is possible: upper lash travels down, iris clips to white. Classification is relative to the eye — on shadowed art the "white" is dark blue-grey and mostly invented completion under the iris (86% on the swing scene, labelled in the manifest); a flat solid-colour eye stays honest iris-only. `--blink` writes a demo GIF; the closed-eye arc is the painted upper lash in motion, not a drawn closed eye
+- `parameters.json` — standard 19-parameter plan (Angle/Eye/Brow/Body/Breath/Hair; +ParamMouthOpenY/Form only when a mouth layer was split, nose face-baked), deformer hierarchy, per-part parameter bindings, a `blink_plan` (EyeBlink group, iris→white clipping pairs) and a `rig_plan`: the manual-mesh facial route — sparse outline-traced mesh budgets per part (never dense auto mesh; ~300 vertices estimated on the demo pack, ~600 on the 22-part swing scene), measured deform-path anchors (mouth left/centre/right corners, eye inner/centre/outer), moderate deform-path width scaled to the part at hardness 50, **two** eye-open keyforms (0/1) and **three** mouth-open keyforms (0/0.5/1, the half-open keyform stops lip lines flipping). A plan only: meshes/keyforms are Cubism work, no .moc3
+- eyes split into `eye_r/l_white` + `eye_r/l_iris` + `eye_r/l_lash_upper/lower` (22 parts total on the swing scene) so a blink keyform is possible: upper lash travels down, iris clips to white. Classification is relative to the eye — on shadowed art the "white" is dark blue-grey and mostly invented completion under the iris (~80% on the swing scene, labelled in the manifest); a flat solid-colour eye stays honest iris-only. `--blink` writes a demo GIF; the closed-eye arc is the painted upper lash in motion, not a drawn closed eye
+- mouth splits into `mouth_upper`/`mouth_lower` only on evidence: a confident painted mouth line/blob centred in the lower face (clearly darker/more saturated than skin, much wider than tall), or an explicitly seeded `mouth`/`mouth_upper`/`mouth_lower`. Flat/simple art gets a movable mouth; a faint shadowed mouth or a diagonal hair strand stays face-baked instead of becoming a skin patch, and then no mouth parameters are emitted (`rig_plan.mouth.status: face_baked`). No mouth interior is invented: opening reveals completed face skin unless you paint/seed `mouth_interior`. `--mouth` writes the open/close demo GIF
+- `--sway` writes `sway.gif` (48 frames, ~24fps, 2s seamless pingpong loop) and `parameters.json` gains a `sway_plan` (per-part puppet pins root/mid/tip, amplitude, lag, roundness, root->tip travel). Motion follows the PS-split + AE puppet-pin workflow: root pins fixed, tip pins full amplitude, sine-sampled pingpong with easy ease (velocity zero at extremes), per-strand lag plus phase travel so bends run down the hair instead of swinging rigid, skirt hem ripple, body/arm drift, head parts share one rigid field so face/eyes/brows never tear, background still. The sway renderer extends the backdrop under the character (invented colour propagation, render-only; PSD layers untouched) so swaying parts never reveal transparency. Demo renderer, not Cubism keyforms/physics
 - `character.physics3.json` — physics draft, one pendulum group per hair mass (front lighter, back longer/heavier). Import and tune in Cubism; unverified in runtime
 
 ## How it works / 原理
@@ -102,12 +110,17 @@ Output / 输出：
 - The `live2d19` preset is a **template**, not face detection: give it a
   face box, and expect to nudge seeds (`--template-out`) on finished
   illustrations. Measured preset-only on the 1259×1259 swing scene:
-  19 parts in ~26 s, recomposite mean error 0.06/255, no uncovered
-  pixels — but brow/mouth patches are skin where the painted feature
-  is too faint, and body/skirt boundaries are geometric. Hand-placed
-  seeds remain the precise route. `--refine19` carves brow/nose/mouth
-  from the face by anatomy fractions; carved patches are reassigned
-  original pixels, not recovered features.
+  22 parts, recomposite mean error 0.13/255, no uncovered pixels.
+  The nose stays baked into the face layer, and so does the mouth
+  on this shadowed scene (forcing it out only makes skin patches;
+  on flat art with a painted mouth line it splits upper/lower);
+  brows are thin
+  fitted arc bands, and a long accessory's terminal shoulder wedge
+  returns to the body. Body/skirt boundaries are still geometric.
+  Hand-placed seeds remain the precise route. `--refine19` carves
+  brows from the face by anatomy fractions, merges any coarse nose
+  split back into the face, and splits the mouth only when the
+  painted line is confidently there.
 - PSD channels are stored raw but cropped to each layer's bounding box.
   Measured on a detailed 2070×1128 transparent banner (auto mode):
   ~11 s end to end; detailed shading/text fragments into colour regions,
@@ -128,7 +141,7 @@ and smooth frame-to-frame change (no pops). Writes `layerlift_demo/demo.gif`.
 
 ```bash
 pip install pytest numpy Pillow
-python -m pytest tests/ -q   # 27 tests
+python -m pytest tests/ -q   # 38 tests
 ```
 
 MIT © Lik
