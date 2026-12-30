@@ -35,6 +35,9 @@ def main(argv=None) -> int:
     ap.add_argument("--parts", type=int, default=16)
     ap.add_argument("--colors", type=int, default=14)
     ap.add_argument("--bleed", type=int, default=14, help="occlusion-completion reach in px")
+    ap.add_argument("--blink", action="store_true",
+                    help="also write blink.gif: ParamEye*Open demo cycle "
+                         "(upper lash travels down over white/iris)")
     ap.add_argument("--no-edge-refine", action="store_true",
                     help="keep hard mask edges (default: guided-filter soft alpha)")
     args = ap.parse_args(argv)
@@ -70,6 +73,9 @@ def main(argv=None) -> int:
                           drop=[d for d in args.drop.split(",") if d],
                           **({} if seeds else {"max_parts": args.parts, "colors": args.colors}))
         man = write_pack(parts, rgba, Path(args.out))
+        if args.blink:
+            from .live2d import write_blink_gif
+            write_blink_gif(parts, Path(args.out) / "blink.gif")
     except (ValueError, FileNotFoundError) as e:
         print(f"error: {e}", file=sys.stderr)
         return 1

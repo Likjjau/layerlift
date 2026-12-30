@@ -367,10 +367,44 @@ def _cleanup_islands(lab: np.ndarray, alpha: np.ndarray,
     return lab
 
 
+def _chamfer_distance(seed_mask: np.ndarray) -> np.ndarray:
+    """Approximate Euclidean distance to the nearest seed pixel
+    (two-pass chamfer, 1 / sqrt(2) weights; row-wise left/right
+    propagation via cumulative-min so it stays vectorised).  Used for
+    per-part ``radius``: the old Manhattan dilation made the allowed
+    region a diamond, and on flat skin/sky the flood filled the whole
+    diamond -- nose/eye/accessory parts came out as literal diamonds
+    and side hair as arrowheads on the contact sheet."""
+    h, w = seed_mask.shape
+    d = np.where(seed_mask, 0.0, 1e9).astype(np.float64)
+    diag = np.sqrt(2.0)
+    xs = np.arange(w, dtype=np.float64)
+    for _ in range(2):
+        for y in range(h):  # forward: from row above, then left-to-right
+            if y:
+                up = d[y - 1]
+                cand = up + 1.0
+                cand[1:] = np.minimum(cand[1:], up[:-1] + diag)
+                cand[:-1] = np.minimum(cand[:-1], up[1:] + diag)
+                d[y] = np.minimum(d[y], cand)
+            d[y] = xs + np.minimum.accumulate(d[y] - xs)
+        for y in range(h - 1, -1, -1):  # backward: below, right-to-left
+            if y < h - 1:
+                dn = d[y + 1]
+                cand = dn + 1.0
+                cand[1:] = np.minimum(cand[1:], dn[:-1] + diag)
+                cand[:-1] = np.minimum(cand[:-1], dn[1:] + diag)
+                d[y] = np.minimum(d[y], cand)
+            d[y] = -xs + np.minimum.accumulate((d[y] + xs)[::-1])[::-1]
+    return d
+
+
 def watershed_segment(rgba: np.ndarray, seeds: list[dict],
                       step_cost: float = 0.25,
-                      edge_scale: float = 22.0,
-                      color_weight: float = 0.004,
+                      edge_scale: float = 14.0,
+                      color_weight: float = 0.0008,
+                      radial_weight: float = 4.5,
+                      seed_color_penalty: float = 10.0,
                       min_island: int = 90) -> list[Part]:
     """Seeded watershed with edge snapping + seed-colour model.
 
@@ -378,7 +412,7 @@ def watershed_segment(rgba: np.ndarray, seeds: list[dict],
     Dijkstra flood whose step cost is
 
         step_cost + (gradient/edge_scale)**2
-                  + color_weight * colour_distance_to_seed_colours
+                  + color_weight * colour_distance_to_seed_colours**2 (capped)
 
     The squared gradient term is the important part: crossing a
     strong painted edge (dark hair over a pale face, gradient ~100)
@@ -390,6 +424,12 @@ def watershed_segment(rgba: np.ndarray, seeds: list[dict],
     part's seed points/strokes) keeps a dark part from swallowing a
     pale neighbour and vice versa.  Seeds may carry ``strokes``
     (polylines) for thin structures such as chains and strands.
+    Parts with ``radius`` also pay a soft radial cost growing with
+    (distance-to-seed / radius)**2 per step, on top of the hard disc
+    limit: in flat areas (skin, sky) a radius part now hugs its seed
+    stroke instead of filling the whole disc/diamond by proximity,
+    while along a painted structure (eye line, chain, hair strand)
+    the low gradient keeps it claiming the structure itself.
     Tiny seed-less islands are cleaned into their surroundings.
 
     Route for finished painterly illustrations and non-transparent
@@ -410,6 +450,7 @@ def watershed_segment(rgba: np.ndarray, seeds: list[dict],
     flat = img.reshape(-1, 3)
     color_cost = []
     seed_pts = []
+    seed_refs = []
     for s in seeds:
         pts = [(x, y) for x, y in _seed_points(s)
                if 0 <= x < w and 0 <= y < h and alpha[y, x]]
@@ -419,12 +460,18 @@ def watershed_segment(rgba: np.ndarray, seeds: list[dict],
         ref_pts = [(x, y) for x, y in s.get("points", [])
                    if 0 <= x < w and 0 <= y < h and alpha[y, x]] or pts
         refs = np.array([img[y, x] for x, y in ref_pts])
+        seed_refs.append(refs)
         # chunked min-distance to reference colours
         best = np.full(len(flat), 1e9, np.float32)
         for i in range(0, len(flat), 200_000):
             d = np.linalg.norm(flat[i:i + 200_000, None] - refs[None], axis=2)
             best[i:i + 200_000] = d.min(1)
-        color_cost.append((best * color_weight).tolist())
+        # quadratic in colour distance (capped): texture near the seed
+        # colour is almost free, a far colour (pale sky vs dark chain,
+        # skin vs dark eye) is expensive per step -- linear cost let
+        # dark parts leak into pale sky through strand gaps
+        color_cost.append((np.minimum(best, 120.0) ** 2
+                           * color_weight).tolist())
     # optional per-part radius: thin structures (chains, ropes, eyes)
     # may only claim pixels within ``radius`` px of their seeds, so a
     # stroke fencing off a wedge of sky cannot swallow the wedge
@@ -432,10 +479,15 @@ def watershed_segment(rgba: np.ndarray, seeds: list[dict],
     for i, s in enumerate(seeds):
         if s.get("radius"):
             m = np.zeros((h, w), bool)
-            for x, y in _seed_points(s):
-                if 0 <= x < w and 0 <= y < h:
-                    m[y, x] = True
-            allowed.append(_dilate(m, int(s["radius"])).ravel().tolist())
+            for x, y in seed_pts[i]:
+                m[y, x] = True
+            dist_seed = _chamfer_distance(m)
+            radius = float(s["radius"])
+            allowed.append((dist_seed <= radius).ravel().tolist())
+            if radial_weight:
+                radial = radial_weight * np.minimum(dist_seed / radius, 1.0) ** 2
+                color_cost[i] = (np.asarray(color_cost[i], np.float32)
+                                 + radial.ravel().astype(np.float32)).tolist()
         else:
             allowed.append(None)
     labels = [-1] * (h * w)
@@ -444,9 +496,17 @@ def watershed_segment(rgba: np.ndarray, seeds: list[dict],
     for i, pts in enumerate(seed_pts):
         for x, y in pts:
             idx = y * w + x
-            labels[idx] = i
-            dist[idx] = 0.0
-            heapq.heappush(heap, (0.0, idx))
+            # a stroke pixel whose colour is far from the part's seed
+            # colour (stroke crossing sky between chain links, skin
+            # between lashes) must not seed the flood for free: it
+            # starts with a colour penalty, so the neighbour part can
+            # still claim it, while on-structure pixels start at ~0
+            dcol = np.linalg.norm(seed_refs[i] - img[y, x], axis=1).min()
+            d0 = seed_color_penalty * color_weight * min(dcol, 120.0) ** 2
+            if d0 < dist[idx]:
+                labels[idx] = i
+                dist[idx] = d0
+                heapq.heappush(heap, (d0, idx))
     last_row = w * (h - 1)
     while heap:
         d, idx = heapq.heappop(heap)
@@ -555,13 +615,28 @@ def complete_part(rgba: np.ndarray, part: Part, front_masks: list[np.ndarray],
     under = np.zeros_like(mask_c)
     for fm in front_masks:
         under |= fm[y0:y1, x0:x1]
-    grow_zone = _dilate(mask_c, bleed) & under & ~mask_c
+    # Euclidean disc, not Manhattan dilation: the 4-neighbour diamond
+    # left literal diamond corners of invented pixels around the face
+    # (bleed 22) on real art, visible on the contact sheet
+    grow_zone = (_chamfer_distance(mask_c) <= bleed) & under & ~mask_c
     # opening removes thin spikes where the front part is hair strands:
     # without it the completed area grows comb-teeth along strand gaps
     grow_zone = _dilate(_erode(grow_zone, 2), 2) & under & ~mask_c
     if grow_zone.any():
         known = mask_c.copy()
         fill = rgba[y0:y1, x0:x1, :3].astype(np.float64).copy()
+        # diffusion sources far from the part's median colour are the
+        # neighbouring part bleeding into the mask edge (dark strands
+        # on the face rim, pale sky on a hair rim): left as sources
+        # they dye the whole invented area that colour -- the face
+        # completion came out near-black under the bangs.  Pull such
+        # sources most of the way to the median; original pixels in
+        # the layer itself are untouched, only the fill is de-poisoned
+        med = np.median(fill[known], axis=0)
+        dist_c = np.linalg.norm(fill - med, axis=2)
+        poison = known & (dist_c > 70)
+        if poison.any():
+            fill[poison] = med + (fill[poison] - med) * 0.25
         fill[~known] = 0
         target = grow_zone
         for _ in range(iters):
@@ -630,9 +705,39 @@ def guided_filter(guide: np.ndarray, p: np.ndarray, radius: int = 2,
     return np.clip(q, 0.0, 1.0)
 
 
-def refine_edges(rgba: np.ndarray, parts: list[Part], radius: int = 2,
-                 eps: float = 0.002, band: int = 2,
-                 contrast: float = 1.5) -> list[Part]:
+def guided_filter_color(guide: np.ndarray, p: np.ndarray, radius: int = 1,
+                        eps: float = 0.0004) -> np.ndarray:
+    """Colour guided filter: guide is HxWx3 float 0..1, p is HxW 0..1.
+
+    The luminance-only filter misses strand edges that differ in hue
+    more than brightness (blue-black hair over blue-grey skin in
+    shadow) and its radius-2 window washes 1-2px strands out.  The
+    colour version fits alpha as a local linear function of all three
+    channels (He et al. colour guided filter), so a thin strand whose
+    colour differs from skin keeps its own alpha ridge.  Radius 1
+    keeps the support at strand scale."""
+    mean_i = np.stack([_box_filter(guide[..., c], radius)
+                       for c in range(3)], -1)
+    mean_p = _box_filter(p, radius)
+    cov_ip = np.stack([_box_filter(guide[..., c] * p, radius)
+                       - mean_i[..., c] * mean_p for c in range(3)], -1)
+    var = np.empty(guide.shape[:2] + (3, 3), np.float32)
+    for a in range(3):
+        for b in range(3):
+            var[..., a, b] = (_box_filter(guide[..., a] * guide[..., b], radius)
+                              - mean_i[..., a] * mean_i[..., b])
+    var += eps * np.eye(3, dtype=np.float32)
+    acoef = np.linalg.solve(var, cov_ip[..., None])[..., 0]
+    bcoef = mean_p - (acoef * mean_i).sum(-1)
+    mean_a = np.stack([_box_filter(acoef[..., c], radius)
+                       for c in range(3)], -1)
+    q = (mean_a * guide).sum(-1) + _box_filter(bcoef, radius)
+    return np.clip(q, 0.0, 1.0)
+
+
+def refine_edges(rgba: np.ndarray, parts: list[Part], radius: int = 1,
+                 eps: float = 0.0004, band: int = 3,
+                 contrast: float = 1.15) -> list[Part]:
     """Soft-alpha edge refinement for every part, in place.
 
     Only a narrow band around each part's visible mask changes:
@@ -646,12 +751,11 @@ def refine_edges(rgba: np.ndarray, parts: list[Part], radius: int = 2,
     The back-most part only gains fringe, never loses alpha: softening
     its silhouette inward would reveal transparency behind everything.
     Invented fringe is recorded in ``part.edge_mask``.  ``contrast``
-    narrows the guided transition (raw output spreads over ~4px, wider
-    than anti-aliasing should be; 1.5 measured best on flat demo art
-    and the 1259px painterly swing illustration: recomposite mean
-    error 0.08/255, no hard stair-steps, no visible halo)."""
-    guide_full = (rgba[..., :3].astype(np.float32)
-                  @ np.array([0.299, 0.587, 0.114], np.float32)) / 255.0
+    narrows the guided transition.  Strand-scale tuning (colour
+    guide, radius 1, band 3, eps 0.0004, contrast 1.15) replaces the
+    earlier luminance radius-2/band-2/contrast-1.5 setup, which
+    smoothed 1-2px hair strands into the skin."""
+    guide_full = rgba[..., :3].astype(np.float32) / 255.0
     for part in parts:
         ys, xs = np.nonzero(part.mask)
         if len(xs) == 0:
@@ -663,7 +767,7 @@ def refine_edges(rgba: np.ndarray, parts: list[Part], radius: int = 2,
         mask = part.mask[y0:y1, x0:x1]
         completed = part.completed_mask[y0:y1, x0:x1]
         layer = part.rgba[y0:y1, x0:x1].copy()
-        q = guided_filter(guide_full[y0:y1, x0:x1], mask.astype(np.float32),
+        q = guided_filter_color(guide_full[y0:y1, x0:x1], mask.astype(np.float32),
                           radius=radius, eps=eps)
         if contrast != 1.0:
             q = np.clip(0.5 + (q - 0.5) * contrast, 0.0, 1.0)
@@ -695,7 +799,7 @@ def refine_edges(rgba: np.ndarray, parts: list[Part], radius: int = 2,
 
 def decompose(rgba: np.ndarray, seeds=None, bleed: int = 14,
               seed_mode: str = "grow", drop=(), edge_refine: bool = True,
-              edge_radius: int = 2, live2d19: bool = False,
+              edge_radius: int = 1, live2d19: bool = False,
               **kw) -> list[Part]:
     """Segment + occlusion-complete.  ``drop`` names parts to remove
     after segmentation (e.g. a watershed ``background`` part, leaving
@@ -713,7 +817,7 @@ def decompose(rgba: np.ndarray, seeds=None, bleed: int = 14,
         parts = auto_segment(rgba, **kw)
     if live2d19:
         from .live2d import refine_to_live2d19
-        parts = refine_to_live2d19(parts)
+        parts = refine_to_live2d19(parts, rgba)
     if drop:
         parts = [p for p in parts if p.name not in set(drop)]
     for i, p in enumerate(parts):
