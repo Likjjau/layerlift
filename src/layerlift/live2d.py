@@ -438,9 +438,22 @@ def _clean_accessory_terminal(by_name, lum):
                 # rope keeps going as accessory.  (Sky-trimming the
                 # chain fringe shrank ``typical`` on the swing art
                 # until the 32px wedge exceeded 1.4*typical and
-                # survived as a tab west of the chain.)
+                # survived as a tab west of the chain.)  The body
+                # check alone misses the wedge rows just above
+                # where it joins the chain: below them is the wedge
+                # itself (accessory), not body, so two highlight
+                # bars survived at the shoulder.  There the gap
+                # between wedge and chain closes within a few rows
+                # as they merge into one terminal mass; a second
+                # rope's gap stays open.  Either sign trims it.
                 below = body.mask[y + 1:y + 25, a:b + 1]
-                if below.size and below.any(0).mean() > 0.35:
+                gap_a, gap_b = (b + 1, main[0] - 1) if trim_left \
+                    else (main[1] + 1, a - 1)
+                gap_below = acc.mask[y + 1:y + 16, gap_a:gap_b + 1]
+                gap_closes = gap_below.size and \
+                    gap_below.mean(1).max() > 0.8
+                if (below.size and below.any(0).mean() > 0.35) \
+                        or gap_closes:
                     to_body[y, a:b + 1] = acc.mask[y, a:b + 1]
         main_width = main[1] - main[0] + 1
         if main_width > 1.15 * typical:
@@ -475,26 +488,53 @@ def _move_face_intrusions(by_name, lum, skin_med):
     by nearest target inside the component (the sky+collar chunk
     touches both).  Isolated dark/bright components -- painted
     features, highlights, chin shadow -- touch no such part and
-    stay.  Every pixel moves, none drops; capped at 30% of face."""
+    stay.  A second, shallower dark tier (skin-30) catches strand
+    bundles on the cheek that are not dark enough for the first
+    tier (swing art: a 103px bundle at median luminance 49 vs skin
+    83, touching hair_side_l along 49px); it is size-capped and
+    barred from components touching collar/body, because the neck
+    shadow is the same luminance but far larger and collar-bound --
+    it is skin shading and stays.  Every pixel moves, none drops;
+    capped at 30% of face."""
     from .core import _chamfer_distance, _components, _dilate
     face = by_name.get("face")
     if face is None or not face.mask.any():
         return
     hair = [n for n in by_name if n.startswith("hair")]
-    jobs = [(face.mask & (lum < skin_med - 38), hair),
-            (face.mask & (lum > skin_med + 27),
-             [n for n in ("background", "collar") if n in by_name])]
+    # (condition, targets, max component size, forbidden neighbours,
+    #  max centroid height as a fraction of the face bbox)
+    jobs = [(lambda: face.mask & (lum < skin_med - 38), hair,
+             None, (), None),
+            (lambda: face.mask & (lum < skin_med - 30), hair,
+             400, ("collar", "body", "skirt"), 0.72),
+            (lambda: face.mask & (lum > skin_med + 27),
+             [n for n in ("background", "collar") if n in by_name],
+             None, (), None)]
+    _, fy0, _, fy1 = face.bbox()
     budget = 0.30 * face.mask.sum()
-    for cond, targets in jobs:
+    for cond_fn, targets, max_size, forbidden, max_v in jobs:
+        cond = cond_fn()
         if not targets or cond.sum() < 20:
             continue
         comp = _components(np.zeros(lum.shape, np.int32), cond)
         ids, counts = np.unique(comp[cond], return_counts=True)
         for cid, size in zip(ids.tolist(), counts.tolist()):
-            if size < 20 or size > budget:
+            if size < 20 or size > budget \
+                    or (max_size is not None and size > max_size):
                 continue
             m = comp == cid
+            if max_v is not None and fy1 > fy0:
+                # shallow tier only above the jaw: the same
+                # luminance under the chin is neck shadow (swing
+                # art: a 247px jaw-shadow component touching
+                # hair_back), not a cheek strand bundle
+                cy = float(np.nonzero(m)[0].mean())
+                if (cy - fy0) / (fy1 - fy0) > max_v:
+                    continue
             ring = _dilate(m, 1) & ~m
+            if any(n in by_name and (ring & by_name[n].mask).sum() >= 5
+                   for n in forbidden):
+                continue
             touching = [t for t in targets
                         if (ring & by_name[t].mask).sum() >= 5]
             if not touching:
@@ -567,6 +607,11 @@ def _reclaim_accessory_components(by_name, lum):
     is a link, not hair: move it whole.  Two passes, because one
     stolen link often shields the next (the 80px hair_front_03
     link touched only body until the body link above it moved).
+    Wide thin bars are refused: the shoulder highlight strips the
+    terminal trim had just returned to body are chain-luminance
+    bars (33x5 and 35x3px on the swing art) touching the chain at
+    one end, and reclaiming them whole re-grew the tab west of the
+    last links.  A link is compact; a highlight strip is not.
     The donor's main mass never moves; capped at 15% of the
     accessory per call; every pixel moves, none drops."""
     from .core import _components, _dilate
@@ -586,11 +631,15 @@ def _reclaim_accessory_components(by_name, lum):
             ids, counts = np.unique(comp[donor.mask], return_counts=True)
             main = ids[np.argmax(counts)]
             for cid, size in zip(ids.tolist(), counts.tolist()):
-                if cid == main or size < 15 or size > 600 \
+                if cid == main or size < 8 or size > 600 \
                         or size > 0.05 * donor.mask.sum() \
                         or size > budget:
                     continue
                 m = comp == cid
+                ys, xs = np.nonzero(m)
+                bw, bh = xs.max() - xs.min() + 1, ys.max() - ys.min() + 1
+                if bw >= 20 and bw >= 3 * bh:
+                    continue  # shoulder highlight bar, not a link
                 if abs(float(np.median(lum[m])) - med) > 30:
                     continue
                 ring = _dilate(m, 1) & ~m
@@ -602,6 +651,51 @@ def _reclaim_accessory_components(by_name, lum):
                 moved_any = True
         if not moved_any:
             break
+
+
+def _return_detached_accessory_strands(by_name, lum):
+    """Return hair-highlight strands claimed by ``accessory``.
+
+    Where the chain passes the hair edge the flood also claims the
+    bright rim strand beside it (swing art: a detached 143px,
+    10x41px strand at median luminance 72 vs the chain's 57,
+    touching hair_front_03 and sky, floating west of the links --
+    it would swing with the chain, not the hair).  A detached
+    accessory component that is thin and tall, brighter than the
+    chain itself, and hugging a hair part is that strand, not an
+    occluded link: links are as wide as the chain and share its
+    luminance.  It moves to the hair part it touches most; the
+    main chain mass never moves; pixels move, none drop."""
+    from .core import _components, _dilate
+    acc = by_name.get("accessory")
+    hair = [n for n in by_name if n.startswith("hair")]
+    if acc is None or not hair or acc.mask.sum() < 500:
+        return
+    med = float(np.median(lum[acc.mask]))
+    comp = _components(np.zeros(lum.shape, np.int32), acc.mask)
+    ids, counts = np.unique(comp[acc.mask], return_counts=True)
+    main = ids[np.argmax(counts)]
+    body = by_name.get("body")
+    for cid, size in zip(ids.tolist(), counts.tolist()):
+        if cid == main or size < 30 or size > 0.05 * acc.mask.sum():
+            continue
+        m = comp == cid
+        ys, xs = np.nonzero(m)
+        bw, bh = xs.max() - xs.min() + 1, ys.max() - ys.min() + 1
+        if bw > 12 or bh < 3 * bw:
+            continue  # link-shaped: keep
+        if float(np.median(lum[m])) < med + 8:
+            continue  # chain luminance: an occluded segment, keep
+        ring = _dilate(m, 1) & ~m
+        if body is not None and (ring & body.mask).sum() >= 5:
+            continue
+        touching = [(int((ring & by_name[n].mask).sum()), n)
+                    for n in hair]
+        touching = [t for t in touching if t[0] >= 10]
+        if not touching:
+            continue
+        by_name[max(touching)[1]].mask |= m
+        acc.mask &= ~m
 
 
 def _return_bright_hair_fragments(by_name, lum, skin_med):
@@ -792,6 +886,7 @@ def _clean_face_features(by_name, rgba):
     _clean_accessory_terminal(by_name, lum)
     _reclaim_accessory_envelope(by_name, lum)
     _reclaim_accessory_components(by_name, lum)
+    _return_detached_accessory_strands(by_name, lum)
     _move_face_intrusions(by_name, lum, skin_med)
     # stray strands in the face -> front hair cluster by x-third
     strands = face.mask & (local - lum > 12) & (lum < skin_med - 12)
@@ -910,17 +1005,84 @@ def _split_eye_detail(mask: np.ndarray, rgba: np.ndarray):
     # upper lash: darkest fifth only (p35 swallowed the iris top),
     # capped to a lash-thick run per column, then 1px body
     line_up = mask & (v < 0.45) & ((lum <= p20) | (local - lum > 14))
-    lash_upper = _dilate(_cap_lash_runs(line_up, top=True,
-                                        cap=max(3, int(0.16 * height))),
+    cap_up = max(3, int(0.16 * height))
+    lash_upper = _dilate(_cap_lash_runs(line_up, top=True, cap=cap_up),
                          1) & mask & (v < 0.45)
     lash_upper = _bridge_lash_gaps(lash_upper, mask & (v < 0.45))
-    # lower lash is fainter: keep the looser line, cap from below
-    line_lo = mask & (v > 0.62) & ((lum <= p35) | (local - lum > 10))
+    # interior columns with no lash at all: where the whole eye is
+    # uniformly dark (bangs shadow) the darkest-fifth rule misses a
+    # stretch of the painted line -- swing eye_l lost x792-826 of
+    # 789-881, so a blink would tear at the west third.  Between
+    # the lash's own end columns, a column whose top run is dark
+    # for this eye (median <= p75) is lash the threshold missed,
+    # not skin: take its capped top run.  Exterior columns (eye
+    # corners, skin) are never extended into.
+    lash_cols = np.nonzero(lash_upper.any(0))[0]
+    if len(lash_cols) >= 8:
+        for x in range(lash_cols.min(), lash_cols.max() + 1):
+            if lash_upper[:, x].any():
+                continue
+            col = np.nonzero(mask[:, x] & (v[:, 0] < 0.45))[0]
+            if len(col) == 0:
+                continue
+            take = col[col < col[0] + cap_up]
+            gaps = np.nonzero(np.diff(take) > 1)[0]
+            if len(gaps):
+                take = take[:gaps[0] + 1]
+            if float(np.median(lum[take, x])) <= p75:
+                lash_upper[take, x] = True
+    # lower lash is fainter than upper but still a dark line:
+    # p35 alone swallowed the iris bottom on clean art (blue iris
+    # lum ~105 sat at p35, so lash_lower carried iris pixels and
+    # blink left blue on the closed line).  Darkest fifth, or a
+    # strong local line within the darkest third.
+    # saturation gate: a painted iris is saturated, a lash line
+    # is near-neutral dark -- without it the iris bottom edge
+    # (local contrast against white) still qualified
+    line_lo = mask & (v > 0.62) & ((lum <= p20)
+                                   | ((local - lum > 10) & (lum <= p35)
+                                      & (sat < 60)))
     lash_lower = _dilate(_cap_lash_runs(line_lo, top=False,
                                         cap=max(3, int(0.14 * height))),
                          1) & mask & (v > 0.62) & ~lash_upper
+    if lash_lower.sum() < 0.02 * mask.sum():
+        # shadowed painterly art: the whole eye is dark teal, the
+        # strict/saturation gate finds almost no lower line (swing
+        # eye_r lost it entirely and it folded into iris).  Fall
+        # back to the looser darkest-third rule -- on such art
+        # there is no saturated iris bottom to swallow.
+        line_lo = mask & (v > 0.62) & ((lum <= p35)
+                                       | (local - lum > 10))
+        lash_lower = _dilate(_cap_lash_runs(
+            line_lo, top=False, cap=max(3, int(0.14 * height))),
+            1) & mask & (v > 0.62) & ~lash_upper
     lash_lower = _bridge_lash_gaps(lash_lower,
-                                   mask & (v > 0.62) & ~lash_upper)
+                                   mask & (v > 0.62) & ~lash_upper,
+                                   max_gap=14)
+    # interior columns with no lower lash (faint painted line under
+    # bangs shadow: swing eye_r lower lash covered only the middle
+    # 40 of 92 eye columns, eye_l two chunks): between the lash's
+    # own end columns, take eye pixels near the interpolated lash
+    # height when they are dark for this eye -- the line the
+    # threshold missed, not skin/white.  Exterior never extended.
+    low_cols = np.nonzero(lash_lower.any(0))[0]
+    if len(low_cols) >= 8:
+        cent = {int(x): float(np.nonzero(lash_lower[:, x])[0].mean())
+                for x in low_cols}
+        xs_sorted = sorted(cent)
+        for x in range(xs_sorted[0], xs_sorted[-1] + 1):
+            if lash_lower[:, x].any():
+                continue
+            left = max(c for c in xs_sorted if c < x)
+            right = min(c for c in xs_sorted if c > x)
+            y_hat = cent[left] + (cent[right] - cent[left]) \
+                * (x - left) / (right - left)
+            col = np.nonzero(mask[:, x] & (v[:, 0] > 0.62)
+                             & ~lash_upper[:, x])[0]
+            take = col[np.abs(col - y_hat) <= 2.5]
+            take = take[lum[take, x] <= p35] if len(take) else take
+            if len(take):
+                lash_lower[take, x] = True
     rest = mask & ~lash_upper & ~lash_lower
     # brightest slice, plus genuinely low-saturation bright pixels
     # (painted eye-white on clean art is near-neutral; skin/iris are
@@ -929,14 +1091,20 @@ def _split_eye_detail(mask: np.ndarray, rgba: np.ndarray):
     # consolidate: brightest-slice white comes out as scattered
     # highlight specks (swing eyes: 21-22 components, main under
     # half) -- a blink keyform squashing that tears.  Fold specks
-    # under 4px into iris, then bridge short horizontal gaps the
-    # way lash gaps are bridged, so white reads as one band.
+    # into iris, then bridge short horizontal gaps the way lash
+    # gaps are bridged, so white reads as one band.
     from .core import _components
     if white.any():
         comp = _components(np.zeros(lum.shape, np.int32), white)
         ids, counts = np.unique(comp[white], return_counts=True)
+        # highlight specks inside the iris are not eye-white: left
+        # in white they each grow a completion disc (swing eyes:
+        # isolated teal discs above/beside the eye).  A real white
+        # side-band is a large share of the white total; a speck
+        # under 16px or 8% of white folds back into iris.
+        speck = max(16, 0.08 * white.sum())
         for cid, size in zip(ids.tolist(), counts.tolist()):
-            if size < 4:
+            if size < speck:
                 white &= comp != cid
         white = _bridge_lash_gaps(white, rest, max_gap=6)
     iris = rest & ~white
@@ -1084,11 +1252,12 @@ def refine_to_live2d19(parts, rgba=None):
             p.name = name
             by_name[name] = p
 
-    def add(name, mask, bleed=None):
+    def add(name, mask, bleed=None, complete_only_under=None):
         if mask is not None and mask.any() and name not in by_name:
             part = Part(name, mask, np.zeros(mask.shape + (4,), np.uint8),
                         np.zeros_like(mask))
             part.bleed = bleed
+            part.complete_only_under = complete_only_under
             by_name[name] = part
             return part
         return by_name.get(name)
@@ -1183,11 +1352,20 @@ def refine_to_live2d19(parts, rgba=None):
                 continue
             del by_name[eye]
             for suffix, mask in subs.items():
-                # white bleed 10 invented a halo wider than the eye
-                # itself (83-87% completed); 5 still closes the
-                # blink gap without spilling past the eye corners
-                bleed = {"white": 5, "iris": 4}.get(suffix, 3)
-                add(f"{eye}_{suffix}", mask, bleed=bleed)
+                # completion stays inside the eye: white completes
+                # only under its own iris/lashes (unrestricted it
+                # grew discs under front hair), iris only under
+                # the lashes, and lashes do not complete at all --
+                # the painted line itself travels on blink, an
+                # invented fringe around it only fragments.
+                policy = {
+                    "white": (5, (f"{eye}_iris", f"{eye}_lash_upper",
+                                  f"{eye}_lash_lower")),
+                    "iris": (3, (f"{eye}_lash_upper",
+                                 f"{eye}_lash_lower")),
+                }.get(suffix, (0, ()))
+                add(f"{eye}_{suffix}", mask, bleed=policy[0],
+                    complete_only_under=policy[1])
     order = {name: i for i, name in enumerate(LIVE2D19_PARTS)}
     # optional mouth sits over the face, under side/front hair
     for extra in ("mouth_interior", "mouth_lower", "mouth_upper",
@@ -1243,6 +1421,54 @@ def _warp_eye_layer(layer: np.ndarray, dy: float, scale_y: float,
     return out
 
 
+def _eye_geometry(parts):
+    eye_geo = {}
+    for eye in ("eye_r", "eye_l"):
+        subs = [p for p in parts if p.name == eye
+                or p.name.startswith(eye + "_")]
+        ys = [np.nonzero(p.mask)[0] for p in subs if p.mask.any()]
+        if ys:
+            ys = np.concatenate(ys)
+            eye_geo[eye] = (ys.min(), ys.max())
+    return eye_geo
+
+
+def _blink_layer(p, eye_geo, openness: float) -> np.ndarray:
+    """One part's layer at a blink openness (non-eye parts pass
+    through; lash edge fringe is dropped, see render_blink)."""
+    layer = p.rgba
+    if "_lash_" in p.name and p.edge_mask is not None \
+            and p.edge_mask.any():
+        layer = layer.copy()
+        layer[p.edge_mask] = 0
+    for eye, (top, bottom) in eye_geo.items():
+        if p.name != eye and not p.name.startswith(eye + "_"):
+            continue
+        height = max(1, bottom - top)
+        anchor = bottom - 0.08 * height   # lower lash line
+        if p.name.endswith("_lash_upper"):
+            ys = np.nonzero(p.mask)[0]
+            centroid = ys.mean() if len(ys) else top
+            layer = _warp_eye_layer(
+                layer, (1 - openness) * (anchor - centroid),
+                0.65 + 0.35 * openness, anchor)
+        elif p.name.endswith("_lash_lower"):
+            layer = _warp_eye_layer(
+                layer, -(1 - openness) * 0.10 * height, 1.0, anchor)
+        else:  # white / iris / whole eye: squash to the anchor
+            layer = _warp_eye_layer(layer, 0.0, max(openness, 0.02),
+                                    anchor)
+            # Cubism clips iris to the closing white shape; fade
+            # the squashed layers over the last 40% of closing so
+            # shut = skin (face completion lid) + lash line only.
+            if openness < 0.4:
+                layer = layer.copy()
+                layer[..., 3] = (layer[..., 3].astype(np.float32)
+                                 * (openness / 0.4)).astype(np.uint8)
+        break
+    return layer
+
+
 def render_blink(parts, openness: float = 1.0) -> np.ndarray:
     """Composite the pack at a blink openness (1 open, 0 closed).
 
@@ -1257,36 +1483,9 @@ def render_blink(parts, openness: float = 1.0) -> np.ndarray:
     openness = float(min(1.0, max(0.0, openness)))
     h, w = parts[0].rgba.shape[:2]
     canvas = np.zeros((h, w, 4), np.float32)
-    # per-eye geometry from the sub-layers present
-    eye_geo = {}
-    for eye in ("eye_r", "eye_l"):
-        subs = [p for p in parts if p.name == eye
-                or p.name.startswith(eye + "_")]
-        if not subs:
-            continue
-        ys = np.concatenate([np.nonzero(p.mask)[0] for p in subs
-                             if p.mask.any()])
-        if len(ys):
-            eye_geo[eye] = (ys.min(), ys.max())
+    eye_geo = _eye_geometry(parts)
     for p in parts:
-        layer = p.rgba
-        for eye, (top, bottom) in eye_geo.items():
-            if p.name != eye and not p.name.startswith(eye + "_"):
-                continue
-            height = max(1, bottom - top)
-            anchor = bottom - 0.08 * height   # lower lash line
-            if p.name.endswith("_lash_upper"):
-                ys = np.nonzero(p.mask)[0]
-                centroid = ys.mean() if len(ys) else top
-                layer = _warp_eye_layer(
-                    layer, (1 - openness) * (anchor - centroid), 1.0, anchor)
-            elif p.name.endswith("_lash_lower"):
-                layer = _warp_eye_layer(
-                    layer, -(1 - openness) * 0.06 * height, 1.0, anchor)
-            else:  # white / iris / whole eye: squash to the anchor
-                layer = _warp_eye_layer(layer, 0.0, max(openness, 0.02),
-                                        anchor)
-            break
+        layer = _blink_layer(p, eye_geo, openness)
         a = layer[..., 3:4].astype(np.float32) / 255.0
         canvas[..., :3] = layer[..., :3] * a + canvas[..., :3] * (1 - a)
         canvas[..., 3:4] = a * 255 + canvas[..., 3:4] * (1 - a)
@@ -1395,7 +1594,7 @@ def sway_plan(parts) -> dict:
     }
 
 
-def _sway_field(part, shape, phase: float):
+def _sway_field(part, shape, phase: float, box=None):
     """(dx, dy, crop_box) displacement for one part at ``phase``
     (cycles, wraps), or None for a static part.  dx/dy are float32
     arrays over the crop box (bbox + amplitude margin)."""
@@ -1407,9 +1606,12 @@ def _sway_field(part, shape, phase: float):
     x0, y0, x1, y1 = part.bbox()
     if x1 <= x0 or y1 <= y0:
         return None
-    margin = int(np.ceil(amp * 1.3)) + 2
-    cx0, cy0 = max(0, x0 - margin), max(0, y0 - margin)
-    cx1, cy1 = min(w, x1 + margin), min(h, y1 + margin)
+    if box is None:
+        margin = int(np.ceil(amp * 1.3)) + 2
+        cx0, cy0 = max(0, x0 - margin), max(0, y0 - margin)
+        cx1, cy1 = min(w, x1 + margin), min(h, y1 + margin)
+    else:   # caller widened the crop (overall blink travel)
+        cx0, cy0, cx1, cy1 = box
     ys = np.arange(cy0, cy1, dtype=np.float32)
     xs = np.arange(cx0, cx1, dtype=np.float32)
     theta = 2 * np.pi * (phase % 1.0) - lag
@@ -1548,7 +1750,7 @@ def _render_prepared(prepared, shape, phase: float) -> np.ndarray:
                 continue
             crop = premult
         else:
-            dx, dy, _ = _sway_field(part, shape, phase)
+            dx, dy, _ = _sway_field(part, shape, phase, box=box)
             crop = _warp_premult(premult, dx, dy, box)
         cx0, cy0, cx1, cy1 = box
         dst = canvas[cy0:cy1, cx0:cx1]
@@ -1595,6 +1797,122 @@ def write_sway_gif(parts, out_path, frames: int = 48,
     imgs[0].save(out_path, save_all=True, append_images=imgs[1:],
                  duration=duration_ms, loop=0, optimize=True)
     return phases
+
+
+# ------------------------------------------------------- overall demo
+# The whole character at once: sway (hair lag/travel, skirt hem
+# ripple, chain/accessory swing, body drift, rigid head) and the
+# blink keyform running in the same frames, on one timeline.
+# Separate blink/sway GIFs each freeze the other system, which
+# reads as "only the eyes move" / "the face is a statue"; a real
+# Live2D idle runs physics + EyeBlink together.  Timeline: one
+# 4s loop = two 2s sway pingpong cycles + one blink (close fast,
+# hold, open slower) placed off the sway extremes; openness is
+# 1 at both loop ends and sway phase is integral there, so the
+# loop is seamless.
+
+def _smoothstep(t: float) -> float:
+    t = min(1.0, max(0.0, t))
+    return t * t * (3 - 2 * t)
+
+
+def blink_openness(t: float) -> float:
+    """Eye openness over one overall loop (t in cycles, wraps):
+    open, one blink at t=0.55..0.68 (close 0.55-0.59, hold to
+    0.62, open 0.62-0.68), open again -- 1 at t=0 and t=1."""
+    t = t % 1.0
+    if t < 0.55 or t >= 0.68:
+        return 1.0
+    if t < 0.59:
+        return 1.0 - _smoothstep((t - 0.55) / 0.04)
+    if t < 0.62:
+        return 0.0
+    return _smoothstep((t - 0.62) / 0.06)
+
+
+def _premult_crop(layer, box):
+    cx0, cy0, cx1, cy1 = box
+    crop = layer[cy0:cy1, cx0:cx1]
+    a = crop[..., 3:4].astype(np.float32) / 255.0
+    return np.concatenate(
+        [crop[..., :3].astype(np.float32) * a, a * 255.0], axis=2)
+
+
+def _prepare_overall(parts):
+    """Sway-prepared pack with eye-part crops widened to the whole
+    eye box: the travelling upper lash leaves its own painted
+    bbox on the way to the lower lash line and must not clip."""
+    prepared = _prepare_sway(parts)
+    eye_geo = _eye_geometry(parts)
+    h, w = parts[0].rgba.shape[:2]
+    for i, (part, premult, box, static) in enumerate(prepared):
+        eye = next((e for e in eye_geo
+                    if part.name == e
+                    or part.name.startswith(e + "_")), None)
+        if eye is None:
+            continue
+        subs = [p for p in parts if p.name == eye
+                or p.name.startswith(eye + "_")]
+        boxes = [p.bbox() for p in subs]
+        x0 = max(0, min(b[0] for b in boxes) - 4)
+        y0 = max(0, min(b[1] for b in boxes) - 4)
+        x1 = min(w, max(b[2] for b in boxes) + 4)
+        y1 = min(h, max(b[3] for b in boxes) + 4)
+        box = (x0, y0, x1, y1)
+        prepared[i] = (part, _premult_crop(part.rgba, box), box,
+                       static)
+    return prepared, eye_geo
+
+
+def _render_overall_prepared(prepared, eye_geo, shape, t: float):
+    """Frame at loop time t: sway phase 2t (two pingpong cycles
+    per loop), blink openness from the loop timeline.  Eye layers
+    are blink-warped first, then carried by the rigid head sway
+    field with the rest of the head -- no tearing."""
+    openness = blink_openness(t)
+    if openness >= 0.999:
+        return _render_prepared(prepared, shape, 2 * t)
+    frame = list(prepared)
+    for i, (part, premult, box, static) in enumerate(prepared):
+        if any(part.name == e or part.name.startswith(e + "_")
+               for e in eye_geo):
+            layer = _blink_layer(part, eye_geo, openness)
+            frame[i] = (part, _premult_crop(layer, box), box, static)
+    return _render_prepared(frame, shape, 2 * t)
+
+
+def render_overall(parts, t: float = 0.0) -> np.ndarray:
+    """Composite the whole idle at loop time ``t`` (cycles;
+    t=0 == t=1): hair/skirt/chain sway plus the blink, together.
+    Returns RGBA uint8."""
+    prepared, eye_geo = _prepare_overall(parts)
+    return _render_overall_prepared(
+        prepared, eye_geo, parts[0].rgba.shape[:2], t)
+
+
+def write_overall_gif(parts, out_path, frames: int = 96,
+                      duration_ms: int = 42,
+                      max_width: int = 512) -> list[float]:
+    """Seamless overall idle GIF: ``frames`` samples of one 4s
+    loop at ~24fps -- two sway pingpong cycles (hair lag/travel,
+    skirt ripple, chain swing) with one blink inside it.  Frame
+    at t=1 is never written; it equals t=0."""
+    from PIL import Image
+    prepared, eye_geo = _prepare_overall(parts)
+    shape = parts[0].rgba.shape[:2]
+    times = [i / frames for i in range(frames)]
+    imgs = []
+    for t in times:
+        im = Image.fromarray(
+            _render_overall_prepared(prepared, eye_geo, shape, t))
+        if im.width > max_width:
+            im = im.resize((max_width,
+                            int(im.height * max_width / im.width)),
+                           Image.LANCZOS)
+        imgs.append(im.convert("RGB"))
+    imgs[0].save(out_path, save_all=True, append_images=imgs[1:],
+                 duration=duration_ms, loop=0, optimize=True)
+    return times
 
 
 # ------------------------------------------- parameter / physics generation

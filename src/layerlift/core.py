@@ -2,9 +2,11 @@
 
 No GPU, no API key, no model download.  Segmentation is classical
 (colour clustering + connected components, or seeded region growing);
-occlusion completion is diffusion inpainting and is always labelled as
-approximate in the manifest -- completed pixels are invented, never
-recovered originals.
+occlusion completion is reflection/diffusion inpainting (the painting
+under a lifted part is invented by continuing its own gradient and
+texture under the occluder) and is always labelled as approximate in
+the manifest -- completed pixels are invented, never recovered
+originals.
 """
 from __future__ import annotations
 
@@ -26,6 +28,11 @@ class Part:
     completed_mask: np.ndarray     # bool HxW, invented pixels only
     order: int = 0                 # draw order, 0 = back
     bleed: int | None = None       # per-part completion reach override
+    # completion only under these front part names (eye white must
+    # complete under its own iris/lash, not under front hair --
+    # unrestricted, highlight specks grew invented discs under
+    # hair strands above the eye)
+    complete_only_under: tuple | None = None
     edge_mask: np.ndarray | None = None  # invented AA fringe outside mask
 
     @property
@@ -326,11 +333,11 @@ def seed_segment(rgba: np.ndarray, seeds: list[dict], tol: float = 42.0) -> list
 
 
 
-def _seed_points(seed: dict):
-    """Points plus densified strokes: a stroke is a polyline of [x,y]
-    vertices (chain links, hair strands, eye outlines are lines, not
-    dots -- sparse dots let the flood leak across them)."""
-    pts = [tuple(pt) for pt in seed.get("points", [])]
+def _stroke_points(seed: dict):
+    """Densified stroke polylines: chain links, hair strands and eye
+    outlines are lines, not dots -- sparse dots let the flood leak
+    across them."""
+    pts = []
     for stroke in seed.get("strokes", []):
         for (x0, y0), (x1, y1) in zip(stroke, stroke[1:]):
             n = max(1, int(max(abs(x1 - x0), abs(y1 - y0)) // 2))
@@ -338,6 +345,63 @@ def _seed_points(seed: dict):
                 pts.append((round(x0 + (x1 - x0) * i / n),
                             round(y0 + (y1 - y0) * i / n)))
     return pts
+
+
+def _seed_points(seed: dict):
+    return [tuple(pt) for pt in seed.get("points", [])] \
+        + _stroke_points(seed)
+
+
+def _snap_stroke_points(img, alpha, stroke_pts, refs, snap_r):
+    """Snap off-colour stroke points onto the painted structure.
+
+    Template/hand strokes only approximate a thin structure: on the
+    swing art the accessory stroke runs ~37px east of the lower
+    chain, on pale sky.  Those sky seed pixels start with a large
+    colour penalty and get stolen by the background flood before
+    they can expand, so the whole lower chain (y340-650) was never
+    claimed -- the accessory layer ended at y337.  A stroke point
+    whose colour is far from the part's seed colour therefore
+    searches within ``snap_r`` for the pixel minimising
+    colour-distance + 1.5 * spatial-distance and moves there if it
+    lands on-colour; points already on the structure, and points
+    with nothing on-colour nearby (a stroke crossing sky between
+    links), keep their place and the usual seed penalty."""
+    if not stroke_pts or len(refs) == 0:
+        return stroke_pts
+    h, w = alpha.shape
+    xs = [x for x, _ in stroke_pts]
+    ys = [y for _, y in stroke_pts]
+    x0, x1 = max(0, min(xs) - snap_r), min(w, max(xs) + snap_r + 1)
+    y0, y1 = max(0, min(ys) - snap_r), min(h, max(ys) + snap_r + 1)
+    sub = img[y0:y1, x0:x1].reshape(-1, 3)
+    dcol = np.full(len(sub), 1e9, np.float32)
+    for i in range(0, len(sub), 200_000):
+        d = np.linalg.norm(sub[i:i + 200_000, None] - refs[None], axis=2)
+        dcol[i:i + 200_000] = d.min(1)
+    dcol = dcol.reshape(y1 - y0, x1 - x0)
+    dcol[~alpha[y0:y1, x0:x1]] = 1e9
+    yy, xx = np.mgrid[-snap_r:snap_r + 1, -snap_r:snap_r + 1]
+    spatial = 1.5 * np.hypot(xx, yy).astype(np.float32)
+    out = []
+    for x, y in stroke_pts:
+        here = float(dcol[y - y0, x - x0])
+        if here <= 45:
+            out.append((x, y))
+            continue
+        wx0, wx1 = max(x0, x - snap_r), min(x1, x + snap_r + 1)
+        wy0, wy1 = max(y0, y - snap_r), min(y1, y + snap_r + 1)
+        window = dcol[wy0 - y0:wy1 - y0, wx0 - x0:wx1 - x0] \
+            + spatial[wy0 - (y - snap_r):wy1 - (y - snap_r),
+                      wx0 - (x - snap_r):wx1 - (x - snap_r)]
+        j = int(np.argmin(window))
+        sy, sx = wy0 + j // window.shape[1], wx0 + j % window.shape[1]
+        if float(dcol[sy - y0, sx - x0]) < 45 \
+                and float(window.flat[j]) < here:
+            out.append((int(sx), int(sy)))
+        else:
+            out.append((x, y))
+    return out
 
 
 def _cleanup_islands(lab: np.ndarray, alpha: np.ndarray,
@@ -456,11 +520,23 @@ def watershed_segment(rgba: np.ndarray, seeds: list[dict],
                if 0 <= x < w and 0 <= y < h and alpha[y, x]]
         if not pts:
             raise ValueError(f"seed {s['name']!r} has no point on opaque pixels")
-        seed_pts.append(pts)
         ref_pts = [(x, y) for x, y in s.get("points", [])
                    if 0 <= x < w and 0 <= y < h and alpha[y, x]] or pts
         refs = np.array([img[y, x] for x, y in ref_pts])
         seed_refs.append(refs)
+        # stroke points that miss the structure (template stroke
+        # beside a chain) snap onto it before seeding the flood
+        stroke_pts = [(x, y) for x, y in _stroke_points(s)
+                      if 0 <= x < w and 0 <= y < h and alpha[y, x]]
+        if stroke_pts:
+            # search wider than the claim radius: the stroke offset
+            # it must correct can exceed the part's own width
+            snap_r = int(min(48, max(24, (s.get("radius") or 24) * 1.5)))
+            snapped = _snap_stroke_points(img, alpha, stroke_pts,
+                                          refs, snap_r)
+            pts = [(x, y) for x, y in s.get("points", [])
+                   if 0 <= x < w and 0 <= y < h and alpha[y, x]] + snapped
+        seed_pts.append(pts)
         # chunked min-distance to reference colours
         best = np.full(len(flat), 1e9, np.float32)
         for i in range(0, len(flat), 200_000):
@@ -595,12 +671,69 @@ def _erode(mask: np.ndarray, px: int) -> np.ndarray:
     return m
 
 
+def _shift_fill(m: np.ndarray, dy: int, dx: int, fill) -> np.ndarray:
+    out = np.full_like(m, fill)
+    if abs(dy) >= m.shape[0] or abs(dx) >= m.shape[1]:
+        return out
+    ys = slice(max(0, dy), m.shape[0] + min(0, dy))
+    xs = slice(max(0, dx), m.shape[1] + min(0, dx))
+    yt = slice(max(0, -dy), m.shape[0] + min(0, -dy))
+    xt = slice(max(0, -dx), m.shape[1] + min(0, -dx))
+    out[ys, xs] = m[yt, xt]
+    return out
+
+
+def _nearest_source(mask: np.ndarray):
+    """Nearest mask pixel (sy, sx) for every pixel, jump flooding.
+
+    Completion reflects across the nearest boundary point, so it
+    needs the nearest original pixel, not just its distance; jump
+    flooding (halving steps, keep the closer candidate) is O(log n)
+    vectorised passes even for a full-canvas background plate."""
+    h, w = mask.shape
+    sy = np.where(mask, np.arange(h, dtype=np.int32)[:, None], -1)
+    sx = np.where(mask, np.arange(w, dtype=np.int32)[None, :], -1)
+    yy, xx = np.mgrid[0:h, 0:w]
+    step = 1
+    while step * 2 < max(h, w):
+        step *= 2
+    while step >= 1:
+        for dy, dx in ((step, 0), (-step, 0), (0, step), (0, -step),
+                       (step, step), (step, -step), (-step, step),
+                       (-step, -step)):
+            cy = _shift_fill(sy, dy, dx, -1)
+            cx = _shift_fill(sx, dy, dx, -1)
+            cand = (cy - yy) ** 2 + (cx - xx) ** 2
+            cur = np.where(sy >= 0, (sy - yy) ** 2 + (sx - xx) ** 2,
+                           np.iinfo(np.int32).max)
+            better = (cy >= 0) & (cand < cur)
+            sy = np.where(better, cy, sy)
+            sx = np.where(better, cx, sx)
+        step //= 2
+    return sy, sx
+
+
 def complete_part(rgba: np.ndarray, part: Part, front_masks: list[np.ndarray],
                   bleed: int = 14, iters: int = 240) -> None:
-    """Extend a part under the parts drawn in front of it (diffusion fill).
+    """Extend a part under the parts drawn in front of it (补图).
 
-    The grown area is invented -- an approximation so the part does not
-    show a hole when it moves in Cubism.  Recorded in completed_mask.
+    Lifting a part out (hair off the face, collar off the body,
+    character off the background) exposes painting that was never
+    drawn; it has to be invented or the layer shows a hole the
+    moment the front part moves in Cubism.  Pure diffusion fill
+    invents it as a flat, greyish smear -- strand texture, cloth
+    folds and sky gradient all wash out, and rim colours (dark
+    strands on the face edge) dye the whole patch.  Instead the
+    fill continues the part's own painting across the boundary:
+    low-frequency shading is extrapolated along the boundary
+    normal (gradient keeps its direction: forehead shading and
+    sky brightening continue instead of flattening), high-
+    frequency detail is reflected from inside the part (hair
+    strands and folds continue under the occluder, fading with
+    depth so deep fill does not clone features).  Diffusion
+    remains only as fallback where reflection cannot land inside
+    the part (thin parts).  Invented pixels are recorded in
+    completed_mask, never passed off as originals.
     """
     layer = np.zeros_like(rgba)
     layer[part.mask] = rgba[part.mask]
@@ -618,53 +751,157 @@ def complete_part(rgba: np.ndarray, part: Part, front_masks: list[np.ndarray],
     # Euclidean disc, not Manhattan dilation: the 4-neighbour diamond
     # left literal diamond corners of invented pixels around the face
     # (bleed 22) on real art, visible on the contact sheet
-    grow_zone = (_chamfer_distance(mask_c) <= bleed) & under & ~mask_c
+    dist_to_mask = _chamfer_distance(mask_c)
+    grow_zone = (dist_to_mask <= bleed) & under & ~mask_c
     # opening removes thin spikes where the front part is hair strands:
-    # without it the completed area grows comb-teeth along strand gaps
-    grow_zone = _dilate(_erode(grow_zone, 2), 2) & under & ~mask_c
+    # without it the completed area grows comb-teeth along strand gaps.
+    # But it also deletes the whole grow strip under a thin strand
+    # lying *across* the part (swing art: 1510px of enclosed holes in
+    # the face layer along strand lines, revealed as transparent
+    # slits when the hair sways).  A grow pixel with original mask on
+    # opposite sides within reach is bridging under such a strand,
+    # not a spike -- a spike at the silhouette has mask on one side
+    # only -- so bridging pixels survive the opening.
+    def _mask_toward(dy, dx, reach=10):
+        seen = np.zeros_like(mask_c)
+        for k in range(1, reach + 1):
+            seen |= _shift(mask_c, dy * k, dx * k)
+        return seen
+    bridge = grow_zone & ((_mask_toward(0, 1) & _mask_toward(0, -1))
+                          | (_mask_toward(1, 0) & _mask_toward(-1, 0)))
+    if bleed < max(mask_c.shape):
+        grow_zone = (_dilate(_erode(grow_zone, 2), 2) | bridge) \
+            & under & ~mask_c
+    # full-plate completion (background) keeps the whole silhouette:
+    # the opening only rounds its corners into transparent notches
     if grow_zone.any():
-        known = mask_c.copy()
-        fill = rgba[y0:y1, x0:x1, :3].astype(np.float64).copy()
-        # diffusion sources far from the part's median colour are the
+        src = rgba[y0:y1, x0:x1, :3].astype(np.float64).copy()
+        # sources far from the part's median colour are the
         # neighbouring part bleeding into the mask edge (dark strands
         # on the face rim, pale sky on a hair rim): left as sources
         # they dye the whole invented area that colour -- the face
         # completion came out near-black under the bangs.  Pull such
-        # sources most of the way to the median; original pixels in
-        # the layer itself are untouched, only the fill is de-poisoned
-        med = np.median(fill[known], axis=0)
-        dist_c = np.linalg.norm(fill - med, axis=2)
-        poison = known & (dist_c > 70)
+        # sources almost all the way to the median (threshold 50,
+        # keep 12% of the offset so some shading direction survives);
+        # original pixels in the layer itself are untouched, only
+        # the fill sources are de-poisoned
+        med = np.median(src[mask_c], axis=0)
+        dist_c = np.linalg.norm(src - med, axis=2)
+        poison = mask_c & (dist_c > 50)
         if poison.any():
-            fill[poison] = med + (fill[poison] - med) * 0.25
-        fill[~known] = 0
+            src[poison] = med + (src[poison] - med) * 0.12
+        # split sources into shading (masked blur) + detail, so the
+        # two can continue differently across the boundary
+        wgt = _box_filter(mask_c.astype(np.float32), 4)
+        base = np.stack([_box_filter((src[..., c] * mask_c).astype(np.float32), 4)
+                         / np.maximum(wgt, 1e-6) for c in range(3)], -1)
+        detail = src - base
+        fill = src.copy()
         target = grow_zone
-        for _ in range(iters):
-            acc = (_shift(fill, 1, 0) + _shift(fill, -1, 0)
-                   + _shift(fill, 0, 1) + _shift(fill, 0, -1))
-            # astype: bool+bool stays bool in numpy, which silently
-            # turned the average into a sum and blew colours to white
-            cnt = (_shift(known, 1, 0).astype(np.int16)
-                   + _shift(known, -1, 0) + _shift(known, 0, 1)
-                   + _shift(known, 0, -1))
-            new = target & ~known & (cnt > 0)
-            if not new.any():
-                break
-            fill[new] = acc[new] / cnt[new][:, None]
-            known |= new
-        done = target & known
-        # smooth the invented area: raw diffusion front leaves streaks
-        # along strand channels, visible as a striped halo when the
-        # front part moves.  Jacobi averaging, original pixels fixed.
-        solid = known  # original + completed; outside stays excluded
-        for _ in range(40):
+        tys, txs = np.nonzero(target)
+        sy, sx = _nearest_source(mask_c)
+        qy, qx = sy[tys, txs], sx[tys, txs]
+        dy = (tys - qy).astype(np.float64)
+        dx = (txs - qx).astype(np.float64)
+        dist = np.hypot(dy, dx)
+        # reflect across the nearest boundary point, sampling at
+        # most 48px inside the part: deeper fill (background plate
+        # centre) stretches rim texture instead of mirroring whole
+        # features across the silhouette
+        scale = np.minimum(1.0, 48.0 / np.maximum(dist, 1.0))
+        ry, rx = np.round(dy * scale), np.round(dx * scale)
+        done = np.zeros_like(target)
+        for t in (1.0, 0.7, 0.45, 0.25):
+            yy = np.round(qy - ry * t).astype(int)
+            xx = np.round(qx - rx * t).astype(int)
+            ok = (~done[tys, txs]) & (yy >= 0) & (yy < src.shape[0]) \
+                & (xx >= 0) & (xx < src.shape[1])
+            if not ok.any():
+                continue
+            yy_c = np.clip(yy, 0, src.shape[0] - 1)
+            xx_c = np.clip(xx, 0, src.shape[1] - 1)
+            ok &= mask_c[yy_c, xx_c]
+            if not ok.any():
+                continue
+            # shading extrapolated along the normal (clamped, and
+            # ramped in with depth so the boundary itself stays
+            # continuous), detail reflected, fading with depth
+            grad = np.clip(base[qy, qx] - base[yy_c, xx_c], -36, 36)
+            ramp = np.minimum(1.6, dist / 28.0)[:, None]
+            fade = (1.0 / (1.0 + dist / 80.0))[:, None]
+            vals = base[qy, qx] + grad * ramp + detail[yy_c, xx_c] * fade
+            fill[tys[ok], txs[ok]] = vals[ok]
+            done[tys[ok], txs[ok]] = True
+        if (target & ~done).any():
+            # diffusion fallback for the pockets reflection could
+            # not reach (thin parts whose mirror lands outside)
+            known = mask_c | done
+            fill[~known] = 0
+            for _ in range(iters):
+                acc = (_shift(fill, 1, 0) + _shift(fill, -1, 0)
+                       + _shift(fill, 0, 1) + _shift(fill, 0, -1))
+                # astype: bool+bool stays bool in numpy, which
+                # silently turned the average into a sum and blew
+                # colours to white
+                cnt = (_shift(known, 1, 0).astype(np.int16)
+                       + _shift(known, -1, 0) + _shift(known, 0, 1)
+                       + _shift(known, 0, -1))
+                new = target & ~known & (cnt > 0)
+                if not new.any():
+                    break
+                fill[new] = acc[new] / cnt[new][:, None]
+                known |= new
+            done = target & known
+        # deep fill (background plate centre, hundreds of px from
+        # the boundary) cannot reflect: clamped-depth sampling
+        # stretches rim colours into radial fan wedges.  Blend it
+        # toward a wide masked blur -- a smooth sky/cloth gradient
+        # -- while the rim, the part a moving occluder actually
+        # reveals, keeps the reflected texture
+        if done.any() and dist_to_mask[done].max() > 45:
+            # coarse harmonic fill: diffuse on an 8x-downsampled
+            # grid (cheap, reaches the plate centre) and upsample --
+            # a true smooth gradient across the silhouette, where a
+            # wide blur of the fan wedges only softens the wedges
+            f = 8
+            hh, ww = mask_c.shape
+            ph, pw = (-hh) % f, (-ww) % f
+            mp = np.pad(mask_c, ((0, ph), (0, pw)))
+            sp = np.pad(src * mask_c[..., None], ((0, ph), (0, pw), (0, 0)))
+            ch, cw = mp.shape[0] // f, mp.shape[1] // f
+            frac = mp.reshape(ch, f, cw, f).mean((1, 3))
+            col = sp.reshape(ch, f, cw, f, 3).sum((1, 3)) \
+                / np.maximum(frac, 1e-6)[..., None] / (f * f)
+            known_c = frac > 0.25
+            fill_c = np.where(known_c[..., None], col, 0.0)
+            for _ in range(4 * max(ch, cw)):
+                acc = (_shift(fill_c, 1, 0) + _shift(fill_c, -1, 0)
+                       + _shift(fill_c, 0, 1) + _shift(fill_c, 0, -1))
+                cnt = (_shift(known_c, 1, 0).astype(np.int16)
+                       + _shift(known_c, -1, 0) + _shift(known_c, 0, 1)
+                       + _shift(known_c, 0, -1))
+                new = ~known_c & (cnt > 0)
+                if not new.any():
+                    break
+                fill_c[new] = acc[new] / cnt[new][:, None]
+                known_c |= new
+            up = np.repeat(np.repeat(fill_c, f, 0), f, 1)[:hh, :ww]
+            up = np.stack([_box_filter(up[..., c].astype(np.float32), f // 2)
+                           for c in range(3)], -1)
+            w = np.clip((dist_to_mask[done] - 35) / 70.0, 0, 0.92)[:, None]
+            fill[done] = (1 - w) * fill[done] + w * up[done]
+        # light smoothing only: enough to soften the reflection
+        # crease at the boundary, not the old 40 Jacobi passes that
+        # washed the continued texture back into a flat smear
+        solid = mask_c | done
+        for _ in range(6):
             cnt = (_shift(solid, 1, 0).astype(np.int16)
                    + _shift(solid, -1, 0) + _shift(solid, 0, 1)
                    + _shift(solid, 0, -1))
             avg = (_shift(fill, 1, 0) + _shift(fill, -1, 0)
                    + _shift(fill, 0, 1) + _shift(fill, 0, -1)) \
                 / np.maximum(cnt, 1)[..., None]
-            fill[done] = avg[done]
+            fill[done] = 0.65 * fill[done] + 0.35 * avg[done]
         sub = layer[y0:y1, x0:x1]
         sub[done, :3] = np.clip(fill[done], 0, 255).astype(np.uint8)
         sub[done, 3] = 255
@@ -806,7 +1043,7 @@ def decompose(rgba: np.ndarray, seeds=None, bleed: int = 14,
     a transparent character cutout); completion of the remaining
     parts still only extends under parts in front of them.
     ``live2d19`` refines coarse parts toward the 19-layer standard
-    (eyes/brows left-right, brow/nose/mouth carved from face, front
+    (eyes/brows left-right, brows carved from face, nose/mouth face-baked, front
     hair in 3 clusters) before completion."""
     if seeds and seed_mode == "watershed":
         parts = watershed_segment(rgba, seeds)
@@ -823,8 +1060,17 @@ def decompose(rgba: np.ndarray, seeds=None, bleed: int = 14,
     for i, p in enumerate(parts):
         p.order = i
     for i, p in enumerate(parts):
-        complete_part(rgba, p, [q.mask for q in parts[i + 1:]],
-                      bleed=p.bleed if p.bleed is not None else bleed)
+        # the background completes as a full plate under the whole
+        # character, not a bleed-width rim: a rim leaves a
+        # character-shaped transparent hole that any sway/turn
+        # reveals.  An explicit per-part bleed still wins.
+        reach = p.bleed if p.bleed is not None else (
+            max(rgba.shape[:2]) if p.name == "background" else bleed)
+        front = parts[i + 1:]
+        if p.complete_only_under is not None:
+            front = [q for q in front
+                     if q.name in p.complete_only_under]
+        complete_part(rgba, p, [q.mask for q in front], bleed=reach)
     if edge_refine:
         refine_edges(rgba, parts, radius=edge_radius)
     return parts
@@ -837,7 +1083,8 @@ def manifest(parts: list[Part], size) -> dict:
     return {
         "missing_standard_parts": missing_standard_parts(parts),
         "canvas": {"width": size[0], "height": size[1]},
-        "note": "completed_px are invented by diffusion fill (approximation), "
+        "note": "completed_px are invented by reflection/diffusion fill "
+                "(occlusion completion, approximation), "
                 "edge_px are invented anti-alias fringe from guided-filter "
                 "edge refinement, original_px are source pixels (RGB exact; "
                 "alpha softened only in the edge band)",

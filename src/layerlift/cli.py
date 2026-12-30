@@ -46,6 +46,10 @@ def main(argv=None) -> int:
                     help="also write sway.gif: seamless 2s puppet-pin "
                          "pingpong loop (hair lag/travel, skirt ripple, "
                          "body drift; root pins fixed)")
+    ap.add_argument("--overall", action="store_true",
+                    help="also write overall.gif: the whole idle in "
+                         "one seamless 4s loop -- hair/skirt/chain "
+                         "sway and the blink together")
     ap.add_argument("--sway-frames", type=int, default=48,
                     help="frames per sway loop (default 48, ~24fps)")
     ap.add_argument("--no-edge-refine", action="store_true",
@@ -96,6 +100,9 @@ def main(argv=None) -> int:
             from .live2d import write_sway_gif
             write_sway_gif(parts, Path(args.out) / "sway.gif",
                            frames=max(8, args.sway_frames))
+        if args.overall:
+            from .live2d import write_overall_gif
+            write_overall_gif(parts, Path(args.out) / "overall.gif")
     except (ValueError, FileNotFoundError) as e:
         print(f"error: {e}", file=sys.stderr)
         return 1
