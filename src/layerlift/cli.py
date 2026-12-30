@@ -27,7 +27,7 @@ def main(argv=None) -> int:
                          "so points can be nudged onto the actual features")
     ap.add_argument("--refine19", action="store_true",
                     help="refine coarse parts toward the 19-layer standard "
-                         "(eyes/brows left-right, brow/nose/mouth from face, "
+                         "(eyes/brows left-right, brows from face, nose/mouth face-baked, "
                          "front hair in 3 clusters)")
     ap.add_argument("--drop", default="",
                     help="comma-separated part names to drop after segmentation, "
@@ -38,6 +38,16 @@ def main(argv=None) -> int:
     ap.add_argument("--blink", action="store_true",
                     help="also write blink.gif: ParamEye*Open demo cycle "
                          "(upper lash travels down over white/iris)")
+    ap.add_argument("--mouth", action="store_true",
+                    help="also write mouth.gif: ParamMouthOpenY demo "
+                         "through the 0/0.5/1 keyforms (only moves "
+                         "when a mouth layer was split)")
+    ap.add_argument("--sway", action="store_true",
+                    help="also write sway.gif: seamless 2s puppet-pin "
+                         "pingpong loop (hair lag/travel, skirt ripple, "
+                         "body drift; root pins fixed)")
+    ap.add_argument("--sway-frames", type=int, default=48,
+                    help="frames per sway loop (default 48, ~24fps)")
     ap.add_argument("--no-edge-refine", action="store_true",
                     help="keep hard mask edges (default: guided-filter soft alpha)")
     args = ap.parse_args(argv)
@@ -76,6 +86,16 @@ def main(argv=None) -> int:
         if args.blink:
             from .live2d import write_blink_gif
             write_blink_gif(parts, Path(args.out) / "blink.gif")
+        if args.mouth:
+            from .live2d import write_mouth_gif
+            write_mouth_gif(parts, Path(args.out) / "mouth.gif")
+            if not any(p.name.startswith("mouth") for p in parts):
+                print("note: no mouth layer split (face-baked), "
+                      "mouth.gif is static")
+        if args.sway:
+            from .live2d import write_sway_gif
+            write_sway_gif(parts, Path(args.out) / "sway.gif",
+                           frames=max(8, args.sway_frames))
     except (ValueError, FileNotFoundError) as e:
         print(f"error: {e}", file=sys.stderr)
         return 1
