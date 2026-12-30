@@ -41,6 +41,9 @@ layerlift scene.png --seeds seeds.json --seed-mode watershed --drop background -
 # (eye_r/eye_l, brow_r/brow_l, nose, mouth_upper/lower, hair_side_r/l,
 # hair_front_01..03, ...; left/right is the character's own)
 layerlift scene.png --preset live2d19 --face-box 600,400,960,640 -o out/
+# + blink.gif demo (ParamEye*Open cycle: upper lash travels down
+# over squashing white/iris -- check the eye split before rigging)
+layerlift scene.png --preset live2d19 --face-box 600,400,960,640 --blink -o out/
 # dump the template, nudge points onto the actual features, rerun precise:
 layerlift scene.png --template-out seeds.json --face-box 600,400,960,640
 # or refine a coarse auto/seed split toward the 19 layers:
@@ -56,7 +59,8 @@ Output / 输出：
 - `parts/NN_name.png` — full-canvas aligned transparent parts
 - `contact_sheet.png` — all parts at a glance
 - `manifest.json` — per part: bbox, pivot, original vs **completed (invented)** pixels, plus `edge_px` invented anti-alias fringe and `missing_standard_parts`
-- `parameters.json` — standard 21-parameter plan (Angle/Eye/Brow/Mouth/Body/Breath/Hair), deformer hierarchy, per-part parameter bindings. A plan only: keyforms are Cubism work, no .moc3
+- `parameters.json` — standard 21-parameter plan (Angle/Eye/Brow/Mouth/Body/Breath/Hair), deformer hierarchy, per-part parameter bindings, plus a `blink_plan` (EyeBlink group, iris→white clipping pairs, keyform notes). A plan only: keyforms are Cubism work, no .moc3
+- eyes split into `eye_r/l_white` + `eye_r/l_iris` + `eye_r/l_lash_upper/lower` (25 parts total on the swing scene) so a blink keyform is possible: upper lash travels down, iris clips to white. Classification is relative to the eye — on shadowed art the "white" is dark blue-grey and mostly invented completion under the iris (86% on the swing scene, labelled in the manifest); a flat solid-colour eye stays honest iris-only. `--blink` writes a demo GIF; the closed-eye arc is the painted upper lash in motion, not a drawn closed eye
 - `character.physics3.json` — physics draft, one pendulum group per hair mass (front lighter, back longer/heavier). Import and tune in Cubism; unverified in runtime
 
 ## How it works / 原理
@@ -70,7 +74,7 @@ Output / 输出：
 2. **Complete occlusions** — each part is extended *under* the parts drawn
    in front of it by diffusion fill, so moving it in Cubism does not reveal
    a hole. Completed pixels are counted and labelled in the manifest.
-3. **Refine edges** — guided filter (pure numpy, painting as guide) turns
+3. **Refine edges** — colour guided filter at strand scale (pure numpy, painting as guide, radius 1) turns
    hard mask edges into soft alpha that follows painted edges instead of
    stair-stepping; fringe colour comes from the part's own pixels
    (decontamination, no neighbour halo), interior pixels untouched.
@@ -98,7 +102,7 @@ Output / 输出：
 - The `live2d19` preset is a **template**, not face detection: give it a
   face box, and expect to nudge seeds (`--template-out`) on finished
   illustrations. Measured preset-only on the 1259×1259 swing scene:
-  19 parts in ~32 s, recomposite mean error 0.08/255, no uncovered
+  19 parts in ~26 s, recomposite mean error 0.06/255, no uncovered
   pixels — but brow/mouth patches are skin where the painted feature
   is too faint, and body/skirt boundaries are geometric. Hand-placed
   seeds remain the precise route. `--refine19` carves brow/nose/mouth
@@ -124,7 +128,7 @@ and smooth frame-to-frame change (no pops). Writes `layerlift_demo/demo.gif`.
 
 ```bash
 pip install pytest numpy Pillow
-python -m pytest tests/ -q   # 19 tests
+python -m pytest tests/ -q   # 27 tests
 ```
 
 MIT © Lik
