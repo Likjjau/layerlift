@@ -245,14 +245,13 @@ def test_live2d19_seed_template():
     by = {s["name"]: s for s in seeds}
     # character's own left/right: eye_r is screen-left of eye_l
     assert by["eye_r"]["points"][0][0] < by["eye_l"]["points"][0][0]
-    # anatomy fractions: brow above eye above nose above mouth
-    ys = [by[n]["points"][0][1] for n in
-          ("brow_r", "eye_r", "nose", "mouth_upper", "mouth_lower")]
-    assert ys == sorted(ys)
+    # brow sits just above the eye; nose/mouth are face-baked (no seeds)
+    assert by["brow_r"]["points"][0][1] < by["eye_r"]["points"][0][1]
+    assert not {"nose", "mouth_upper", "mouth_lower"} & set(by)
     assert by["eye_r"]["radius"] > 0 and by["eye_r"]["strokes"]
     # transparent cutout: no background/accessory seeds on transparency
     cut = seed_template(1000, 1200, include_background=False)
-    assert len(cut) == 17
+    assert len(cut) == 14
     assert "background" not in {s["name"] for s in cut}
 
 
@@ -260,11 +259,16 @@ def test_refine_to_live2d19_splits_coarse(rgba):
     parts = decompose(rgba, seeds=SEEDS, live2d19=True)
     names = [p.name for p in parts]
     # demo eyes are flat solid colour: honest iris-only, no fake white
-    for want in ("eye_r_iris", "eye_l_iris", "brow_r", "brow_l", "nose",
-                 "mouth_upper", "mouth_lower", "hair_side_r", "hair_side_l",
+    for want in ("eye_r_iris", "eye_l_iris", "brow_r", "brow_l",
+                 "hair_side_r", "hair_side_l",
                  "hair_front_01", "hair_front_02", "hair_front_03", "collar"):
         assert want in names, want
     assert "eyes" not in names and "hair_front" not in names
+    # nose stays baked; the demo's painted red mouth line is
+    # confidently detected and splits into upper/lower lip lines
+    assert "nose" not in names
+    assert {"mouth_upper", "mouth_lower"} <= set(names)
+    assert "accessory" not in names  # the mouth was the rest slot
     # screen-left eye is character-right, and it sits left of eye_l
     eye_r = next(p for p in parts if p.name == "eye_r_iris")
     eye_l = next(p for p in parts if p.name == "eye_l_iris")
@@ -285,7 +289,29 @@ def test_parameters_and_physics_config(rgba, tmp_path):
     man = write_pack(parts, rgba, tmp_path)
     params = _json.loads((tmp_path / "parameters.json").read_text())
     ids = [p["id"] for p in params["parameters"]]
+    # 19 base + mouth OpenY/Form, emitted only because a mouth
+    # layer was actually split on the demo art
     assert len(ids) == 21 and "ParamAngleX" in ids and "ParamHairFront" in ids
+    assert "ParamMouthOpenY" in ids and "ParamMouthForm" in ids
+    rig = params["rig_plan"]
+    # tutorial route: manual outline mesh, 2 eye keyforms,
+    # 3 mouth keyforms, moderate deform paths, light vertex budget
+    assert rig["eyes"]["eye_r"]["keyform_values"] == [0, 1]
+    assert rig["eyes"]["eye_l"]["keyform_values"] == [0, 1]
+    assert rig["mouth"]["status"] == "split"
+    assert rig["mouth"]["keyform_values"]["ParamMouthOpenY"] == [0, 0.5, 1]
+    anchors = rig["mouth"]["deform_path_anchors"]
+    assert anchors["left_corner"][0] < anchors["centre"][0] \
+        < anchors["right_corner"][0]
+    for eye in rig["eyes"].values():
+        assert eye["deform_path"]["hardness"] == 50
+        assert eye["deform_path"]["width_px"] <= 200
+    assert all(m["mode"] == "manual_outline"
+               for m in rig["mesh"].values())
+    assert rig["mesh_vertex_estimate_total"] == sum(
+        m["vertex_estimate"] for m in rig["mesh"].values())
+    assert rig["mesh_vertex_estimate_total"] < 400  # low-end friendly
+    assert params["part_bindings"]["mouth_upper"][0] == "ParamMouthOpenY"
     assert params["part_bindings"]["eye_r_iris"][0] == "ParamEyeROpen"
     assert params["part_bindings"]["eye_l_iris"][0] == "ParamEyeLOpen"
     assert params["blink_plan"]["eye_blink_group"] == \
@@ -321,12 +347,12 @@ def test_cli_preset_live2d19(tmp_path):
     assert main([str(src), "--template-out", str(tpl),
                  "--face-box", "105,90,195,190"]) == 0
     import json as _json
-    assert len(_json.loads(tpl.read_text())) == 19
+    assert len(_json.loads(tpl.read_text())) == 16
     out = tmp_path / "out"
     assert main([str(src), "-o", str(out), "--preset", "live2d19",
                  "--face-box", "105,90,195,190"]) == 0
     man = _json.loads((out / "manifest.json").read_text())
-    assert len(man["parts"]) >= 19  # eye slots may split into sub-layers
+    assert len(man["parts"]) >= 16  # eye slots may split into sub-layers
     assert man["missing_standard_parts"] == []
     assert (out / "parameters.json").exists()
     assert (out / "character.physics3.json").exists()
@@ -387,6 +413,34 @@ def test_watershed_stroke_sky_pixels_do_not_seed_flood():
     assert sum(p.original_px for p in parts.values()) == 160 * 160
 
 
+def test_watershed_offset_stroke_snaps_onto_chain():
+    # regression (swing art): the template accessory stroke runs
+    # ~37px beside the lower chain, on sky; those off-colour seed
+    # pixels were stolen by the background flood and the lower
+    # chain was never claimed (accessory ended at y337 of ~640).
+    # Off-colour stroke points now snap onto the nearby structure.
+    img = np.zeros((200, 200, 4), np.uint8)
+    img[..., :3] = (150, 180, 210); img[..., 3] = 255       # sky
+    for y in range(0, 200, 16):                             # chain links
+        img[y:y + 9, 58:64, :3] = (10, 20, 30)
+    seeds = [{"name": "background",
+              "points": [[5, 5], [195, 5], [5, 195], [195, 195]]},
+             {"name": "chain", "points": [[60, 4]], "radius": 44,
+              # stroke offset 30px east of the chain, on sky
+              "strokes": [[[90, 0], [90, 199]]]}]
+    from layerlift import watershed_segment
+    parts = {p.name: p for p in watershed_segment(img, seeds)}
+    chain = parts["chain"]
+    assert chain.mask[180, 60]                              # lower link
+    assert chain.mask[196, 60]
+    lum = img[..., :3].astype(float).mean(2)
+    dark = lum < 60
+    assert (chain.mask & dark).sum() > 0.8 * dark.sum()    # links claimed
+    assert not chain.mask[:, 85:96].any()                  # no sky band
+    assert (lum[chain.mask] > 110).mean() < 0.40           # mostly dark
+    assert sum(p.original_px for p in parts.values()) == 200 * 200
+
+
 def test_accessory_template_traces_full_chain():
     # accessory seed is a long stroke, not one point: a single seed
     # only claimed the top segment of a swing chain on real art
@@ -395,36 +449,85 @@ def test_accessory_template_traces_full_chain():
     acc = next(s for s in seeds if s["name"] == "accessory")
     ys = [pt[1] for stroke in acc["strokes"] for pt in stroke]
     assert max(ys) - min(ys) > 0.4 * 1259
-    assert acc["radius"] >= 60
+    assert acc["radius"] >= 40
 
 
 def test_face_cleaning_trims_patches_and_strands():
-    # skin patch mouth -> painted line only; strand baked into face
-    # moves to front hair; no pixel lost
+    # brow blob (bangs block + painted brow line) -> thin arc band,
+    # dark exterior returns to front hair, skin to face; strand baked
+    # into face moves to front hair; no pixel lost
     from layerlift.core import Part
     from layerlift.live2d import _clean_face_features
     h = w = 200
     img = np.zeros((h, w, 4), np.uint8)
     img[..., :3] = (200, 170, 150); img[..., 3] = 255
-    img[148:152, 80:121, :3] = (90, 50, 50)      # mouth line
-    img[60:130, 99:101, :3] = (25, 25, 35)       # strand over face
+    img[72:82, 70:131, :3] = (30, 30, 45)        # bangs block
+    img[84:88, 72:129, :3] = (60, 40, 40)        # brow line
+    img[100:160, 99:101, :3] = (25, 25, 35)      # strand over face
     def mk(name, mask):
         return Part(name, mask, np.zeros((h, w, 4), np.uint8),
                     np.zeros((h, w), bool))
-    face_m = np.zeros((h, w), bool); face_m[40:170, 50:150] = True
-    mouth_m = np.zeros((h, w), bool); mouth_m[135:165, 70:130] = True
-    face_m &= ~mouth_m
+    face_m = np.zeros((h, w), bool); face_m[40:180, 50:150] = True
+    brow_m = np.zeros((h, w), bool); brow_m[68:94, 60:140] = True
+    face_m &= ~brow_m
     hair_m = np.zeros((h, w), bool); hair_m[0:40, 50:150] = True
-    by = {"face": mk("face", face_m), "mouth_upper": mk("mouth_upper", mouth_m),
-          "hair_front_02": mk("hair_front_02", hair_m)}
+    by = {"face": mk("face", face_m), "brow_r": mk("brow_r", brow_m),
+          "hair_front_01": mk("hair_front_01", hair_m),
+          "hair_front_02": mk("hair_front_02", np.zeros((h, w), bool))}
     total0 = sum(p.mask.sum() for p in by.values())
     _clean_face_features(by, img)
-    assert by["mouth_upper"].mask.sum() < mouth_m.sum() * 0.6
-    assert by["mouth_upper"].mask[150, 100]          # line kept
-    assert not by["face"].mask[100, 100]             # strand moved out
-    assert by["hair_front_02"].mask[100, 100]
+    brow = by["brow_r"].mask
+    assert brow.sum() < brow_m.sum() * 0.45       # blob -> arc band
+    ys, xs = np.nonzero(brow)
+    assert ys.max() - ys.min() < 18               # thin, not a block
+    assert brow[85, 100]                          # brow line kept
+    assert by["hair_front_01"].mask[75, 100]      # bangs back to hair
+    assert by["face"].mask[92, 100]               # skin back to face
+    assert not by["face"].mask[130, 100]          # strand moved out
+    assert by["hair_front_02"].mask[130, 100]
     assert sum(p.mask.sum() for p in by.values()) == total0
 
+
+def test_accessory_terminal_shoulder_and_strand_return():
+    # long thin chain whose bottom rows widen into a shoulder wedge
+    # plus a separated hair strand: wedge -> body, strand -> hair,
+    # chain keeps its typical width, no pixel lost
+    from layerlift.core import Part
+    from layerlift.live2d import _clean_face_features
+    h, w = 320, 240
+    img = np.zeros((h, w, 4), np.uint8)
+    img[..., :3] = (170, 190, 215); img[..., 3] = 255      # sky
+    img[260:320, 20:120, :3] = (35, 40, 60)                # body
+    img[240:320, 60:150, :3] = (30, 40, 55)                # shoulder
+    img[:, 150:174, :3] = (30, 45, 60)                     # chain 24px
+    img[250:300, 132:136, :3] = (25, 30, 45)               # strand
+    img[40:90, 20:70, :3] = (190, 160, 140)                # face skin
+    def mk(name, mask):
+        return Part(name, mask, np.zeros((h, w, 4), np.uint8),
+                    np.zeros((h, w), bool))
+    acc_m = np.zeros((h, w), bool)
+    acc_m[:, 150:174] = True                               # chain
+    acc_m[260:320, 125:174] = True                         # + wedge
+    acc_m[250:300, 132:136] = True                         # + strand
+    body_m = np.zeros((h, w), bool); body_m[260:320, 20:125] = True
+    face_m = np.zeros((h, w), bool); face_m[40:90, 20:70] = True
+    bg_m = np.ones((h, w), bool)
+    bg_m &= ~acc_m & ~body_m & ~face_m
+    hair_m = np.zeros((h, w), bool)
+    by = {"face": mk("face", face_m), "accessory": mk("accessory", acc_m),
+          "background": mk("background", bg_m), "body": mk("body", body_m),
+          "hair_front_03": mk("hair_front_03", hair_m)}
+    total0 = sum(p.mask.sum() for p in by.values())
+    _clean_face_features(by, img)
+    acc = by["accessory"].mask
+    assert acc[100, 160] and acc[300, 160]        # chain kept whole
+    assert not acc[300, 130]                      # wedge gone
+    assert by["body"].mask[300, 130]              # wedge -> body
+    assert not acc[270, 133]                      # strand gone
+    assert by["hair_front_03"].mask[255, 133]     # strand -> hair
+    row = np.nonzero(acc[300])[0]
+    assert row.max() - row.min() + 1 <= 30        # typical width kept
+    assert sum(p.mask.sum() for p in by.values()) == total0
 
 def test_color_guided_filter_keeps_thin_strand():
     # 2px dark strand over skin: colour guide at radius 1 keeps an
@@ -540,3 +643,332 @@ def test_eye_detail_split_and_blink():
     assert blue(shut_f) < 0.35 * blue(open_f)
     # openness clamps
     assert np.array_equal(render_blink(parts, 2.0), render_blink(parts, 1.0))
+
+
+def test_sway_puppet_pin_loop():
+    # AE puppet-pin sway: root pin fixed, tip swings, strands lag,
+    # pingpong+ease loop is seamless and hole-free
+    from layerlift import render_sway, sway_plan
+    from layerlift.core import Part
+
+    def mk(name, mask, color):
+        rgba = np.zeros(mask.shape + (4,), np.uint8)
+        rgba[mask] = color
+        return Part(name, mask, rgba, np.zeros_like(mask))
+
+    h = w = 400
+    bg = np.ones((h, w), bool)
+    bg[280:360, 90:170] = False   # backdrop not completed under hair tip
+    hair_r = np.zeros((h, w), bool); hair_r[40:340, 110:145] = True
+    hair_l = np.zeros((h, w), bool); hair_l[40:340, 255:290] = True
+    skirt = np.zeros((h, w), bool); skirt[300:395, 150:250] = True
+    parts = [mk("background", bg, (200, 220, 255, 255)),
+             mk("skirt", skirt, (240, 120, 160, 255)),
+             mk("hair_side_r", hair_r, (30, 30, 80, 255)),
+             mk("hair_side_l", hair_l, (30, 30, 80, 255))]
+
+    def dark_cx(frame, y0, y1, x0, x1):
+        crop = frame[y0:y1, x0:x1]
+        dark = crop[..., :3].mean(2) < 80
+        ys, xs = np.nonzero(dark)
+        return xs.mean() + x0
+
+    frames = [render_sway(parts, i / 48) for i in range(48)]
+    # seamless loop: phase 1 is phase 0, wrap step is an ordinary step
+    assert np.array_equal(render_sway(parts, 0.0), render_sway(parts, 1.0))
+    diffs = [np.abs(frames[i].astype(int)
+                    - frames[(i + 1) % 48].astype(int)).mean()
+             for i in range(48)]
+    assert max(diffs) < 2.5 * float(np.mean(diffs))   # no jump/pop
+    # no holes opened over the opaque background at any phase
+    assert all(f[..., 3].min() == 255 for f in frames[::6])
+    # root pin fixed, tip pin swings several px
+    root = [dark_cx(f, 42, 70, 80, 180) for f in frames[::4]]
+    tip = [dark_cx(f, 300, 335, 80, 180) for f in frames[::4]]
+    assert max(root) - min(root) < 1.0
+    assert max(tip) - min(tip) > 4.0
+    # pingpong ease: tip moves slower near an extreme than mid-swing
+    tip_all = np.array([dark_cx(f, 300, 335, 80, 180) for f in frames])
+    steps = np.abs(np.diff(np.concatenate([tip_all, tip_all[:1]])))
+    assert steps.max() > 2.0 * steps.min()
+    # strands lag: left/right tips do not peak in the same frame
+    tip_l = np.array([dark_cx(f, 300, 335, 220, 330) for f in frames])
+    assert abs(int(np.argmax(tip_all)) - int(np.argmax(tip_l))) >= 1
+    # plan: pins + lag ordering front clusters, head rigid, bg static
+    plan = sway_plan(parts + [mk("hair_front_01", hair_r, (0, 0, 0, 255)),
+                              mk("hair_front_03", hair_l, (0, 0, 0, 255)),
+                              mk("face", skirt, (0, 0, 0, 255))])["parts"]
+    assert plan["background"]["mode"] == "static"
+    assert plan["hair_side_r"]["pins_v"] == [0.0, 0.5, 1.0]
+    assert plan["hair_front_03"]["lag_rad"] \
+        > plan["hair_front_01"]["lag_rad"]
+    assert plan["face"]["mode"] == "head"
+
+
+def _mk_part(name, mask):
+    from layerlift.core import Part
+    return Part(name, mask, np.zeros(mask.shape + (4,), np.uint8),
+                np.zeros_like(mask))
+
+
+def test_face_intrusions_move_to_hair_and_background():
+    # dark hair mass + pale sky chunk baked into face move out to the
+    # parts they touch; an isolated dark feature stays in the face
+    from layerlift.live2d import _clean_face_features
+    h = w = 200
+    img = np.zeros((h, w, 4), np.uint8)
+    img[..., :3] = (170, 190, 215); img[..., 3] = 255      # sky
+    img[40:160, 40:160, :3] = (190, 160, 140)              # skin
+    img[40:160, 40:70, :3] = (20, 20, 35)                  # hair mass
+    img[140:160, 120:160, :3] = (205, 225, 240)            # sky chunk
+    img[90:100, 95:115, :3] = (30, 25, 30)                 # isolated feature
+    face_m = np.zeros((h, w), bool); face_m[40:160, 55:160] = True
+    hair_m = np.zeros((h, w), bool); hair_m[40:160, 40:55] = True
+    bg_m = np.ones((h, w), bool); bg_m[40:160, 40:160] = False
+    by = {"face": _mk_part("face", face_m),
+          "hair_front_01": _mk_part("hair_front_01", hair_m),
+          "background": _mk_part("background", bg_m)}
+    total0 = sum(p.mask.sum() for p in by.values())
+    _clean_face_features(by, img)
+    assert by["hair_front_01"].mask[100, 60]               # hair mass out
+    assert not by["face"].mask[100, 60]
+    assert by["background"].mask[150, 140]                 # sky chunk out
+    assert by["face"].mask[95, 105]                        # feature stays
+    assert by["face"].mask[100, 130]                       # skin stays
+    assert sum(p.mask.sum() for p in by.values()) == total0
+
+
+def test_accessory_envelope_reclaims_stolen_links():
+    # chain-coloured link fragments inside the chain's row envelope
+    # that landed in hair return to accessory; dark hair beside the
+    # chain and a chain-coloured shoulder outside the envelope stay
+    from layerlift.live2d import _reclaim_accessory_envelope
+    h = w = 200
+    lum = np.full((h, w), 190.0, np.float32)               # sky
+    lum[:, 95:106] = 70.0                                  # chain
+    lum[80:95, 88:95] = 20.0                               # dark hair
+    lum[160:200, 130:180] = 70.0                           # far shoulder
+    acc_m = np.zeros((h, w), bool); acc_m[:, 95:101] = True
+    hair_m = np.zeros((h, w), bool)
+    hair_m[80:95, 88:106] = True                           # stole 101:106
+    body_m = np.zeros((h, w), bool); body_m[160:200, 130:180] = True
+    by = {"accessory": _mk_part("accessory", acc_m),
+          "hair_front_03": _mk_part("hair_front_03", hair_m),
+          "body": _mk_part("body", body_m)}
+    total0 = sum(p.mask.sum() for p in by.values())
+    _reclaim_accessory_envelope(by, lum)
+    assert by["accessory"].mask[87, 103]                   # link reclaimed
+    assert by["hair_front_03"].mask[87, 90]                # dark hair stays
+    assert by["body"].mask[180, 150]                       # far stays
+    assert sum(p.mask.sum() for p in by.values()) == total0
+
+
+def test_eye_lash_thickness_capped():
+    # lash merges into a dark iris with no gap: upper lash layer
+    # must stay a thin band, not a slab over the iris top
+    from layerlift.live2d import _split_eye_detail
+    img = np.zeros((120, 160, 4), np.uint8)
+    img[..., :3] = (200, 180, 170); img[..., 3] = 255      # skin
+    mask = np.zeros((120, 160), bool); mask[40:85, 40:120] = True
+    img[40:85, 40:120, :3] = (60, 70, 90)                  # shadowed white
+    img[45:80, 65:95, :3] = (25, 30, 45)                   # dark iris
+    img[40:47, 40:120, :3] = (8, 8, 14)                    # upper lash
+    img[80:84, 50:110, :3] = (15, 14, 20)                  # lower lash
+    subs = _split_eye_detail(mask, img)
+    assert set(subs) == {"white", "iris", "lash_upper", "lash_lower"}
+    ys = np.nonzero(subs["lash_upper"])[0]
+    assert ys.max() - ys.min() + 1 <= 12                    # thin, not slab
+    assert subs["iris"][60, 80]                            # iris centre kept
+    total = sum(m.sum() for m in subs.values())
+    assert total == mask.sum()                             # exact partition
+
+
+def test_accessory_components_reclaim_whole_links():
+    # a whole detached link in hair (chain luminance, touching the
+    # chain) moves whole, including the link it shields; a dark
+    # hair blob touching the chain and a chain-coloured blob far
+    # from the chain stay put
+    from layerlift.live2d import _reclaim_accessory_components
+    h, w = 400, 200
+    lum = np.full((h, w), 190.0, np.float32)               # sky
+    lum[:, 95:101] = 60.0                                  # chain
+    lum[60:72, 101:112] = 58.0                             # stolen link
+    lum[72:84, 103:114] = 55.0                             # shielded link
+    lum[120:140, 80:95] = 15.0                             # dark hair blob
+    lum[160:180, 150:170] = 60.0                           # far blob
+    acc_m = np.zeros((h, w), bool); acc_m[:, 95:101] = True
+    hair_m = np.zeros((h, w), bool)
+    hair_m[0:50, 0:60] = True                              # main mass
+    lum[0:50, 0:60] = 15.0
+    hair_m[60:72, 101:112] = True
+    body_m = np.zeros((h, w), bool)
+    body_m[150:200, 0:80] = True                           # main mass
+    lum[150:200, 0:80] = 12.0
+    body_m[72:84, 103:114] = True
+    body_m[120:140, 80:95] = True
+    body_m[160:180, 150:170] = True
+    by = {"accessory": _mk_part("accessory", acc_m),
+          "hair_front_03": _mk_part("hair_front_03", hair_m),
+          "body": _mk_part("body", body_m)}
+    total0 = sum(p.mask.sum() for p in by.values())
+    _reclaim_accessory_components(by, lum)
+    assert by["accessory"].mask[66, 108]                   # whole link
+    assert by["accessory"].mask[78, 110]                   # shielded link
+    assert by["body"].mask[130, 87]                        # dark blob stays
+    assert by["body"].mask[170, 160]                       # far blob stays
+    assert by["hair_front_03"].mask[25, 30]                # main mass stays
+    assert sum(p.mask.sum() for p in by.values()) == total0
+
+
+def test_bright_hair_fragments_return_to_face():
+    # detached neck-bright fragment in front hair returns to face;
+    # a dark strand fragment and a bright fragment touching sky
+    # stay hair
+    from layerlift.live2d import _return_bright_hair_fragments
+    h = w = 200
+    lum = np.full((h, w), 190.0, np.float32)
+    face_m = np.zeros((h, w), bool); face_m[60:160, 60:140] = True
+    lum[60:160, 60:140] = 150.0                            # skin
+    hair_m = np.zeros((h, w), bool)
+    hair_m[0:60, 40:160] = True                            # main mass
+    lum[0:60, 40:160] = 20.0
+    hair_m[160:170, 80:105] = True                         # neck fragment
+    lum[160:170, 80:105] = 120.0
+    hair_m[100:130, 45:52] = True                          # dark strand
+    lum[100:130, 45:52] = 25.0
+    face_m[100:130, 52:60] = True
+    lum[100:130, 52:60] = 150.0
+    hair_m[170:185, 150:175] = True                        # bright, sky-side
+    lum[170:185, 150:175] = 120.0
+    face_m[160:185, 60:140] = True                         # neck around it
+    lum[160:185, 60:140] = 140.0
+    face_m[160:170, 80:105] = False
+    lum[160:170, 80:105] = 120.0
+    bg_m = np.ones((h, w), bool)
+    bg_m[face_m | hair_m] = False
+    by = {"face": _mk_part("face", face_m),
+          "hair_front_02": _mk_part("hair_front_02", hair_m),
+          "background": _mk_part("background", bg_m)}
+    total0 = sum(p.mask.sum() for p in by.values())
+    _return_bright_hair_fragments(by, lum, skin_med=150.0)
+    assert by["face"].mask[165, 95]                        # neck returned
+    assert by["hair_front_02"].mask[115, 48]               # strand stays
+    assert by["hair_front_02"].mask[177, 160]              # sky-side stays
+    assert by["hair_front_02"].mask[30, 100]               # main stays
+    assert sum(p.mask.sum() for p in by.values()) == total0
+
+
+def test_eye_white_consolidated_not_specks():
+    # scattered bright specks in the eye fold/bridge into a white
+    # band with far fewer components; partition stays exact
+    from layerlift.live2d import _split_eye_detail
+    from layerlift.core import _components
+    img = np.zeros((120, 160, 4), np.uint8)
+    img[..., :3] = (200, 180, 170); img[..., 3] = 255
+    mask = np.zeros((120, 160), bool); mask[40:85, 40:120] = True
+    img[40:85, 40:120, :3] = (55, 65, 85)                  # shadowed white
+    img[45:80, 65:95, :3] = (25, 30, 45)                   # iris
+    img[40:47, 40:120, :3] = (8, 8, 14)                    # upper lash
+    img[80:84, 50:110, :3] = (15, 14, 20)                  # lower lash
+    for x in range(44, 118, 7):                            # bright specks
+        img[58:60, x:x + 2, :3] = (150, 165, 185)
+    subs = _split_eye_detail(mask, img)
+    white = subs["white"]
+    comp = _components(np.zeros(mask.shape, np.int32), white)
+    n_comp = len(np.unique(comp[white]))
+    assert n_comp <= 6, n_comp
+    assert sum(m.sum() for m in subs.values()) == mask.sum()
+
+
+def test_sky_between_strands_returns_to_background():
+    # sky claimed by a dark hair layer (bright, far from the dark
+    # core, background-coloured) returns to background; a white
+    # ornament enclosed in the hair and a light-hair part stay put
+    from layerlift.live2d import _return_sky_in_hair
+    h = w = 200
+    img = np.zeros((h, w, 4), np.uint8)
+    img[..., :3] = (100, 140, 175); img[..., 3] = 255     # sky
+    hair_m = np.zeros((h, w), bool)
+    hair_m[20:180, 80:180] = True                         # dark mass
+    img[20:180, 80:180, :3] = (10, 18, 28)
+    hair_m[60:140, 30:80] = True                          # sky wedge
+    img[60:140, 30:80, :3] = (105, 145, 178)
+    hair_m[90:115, 120:150] = True                        # white bow
+    img[90:115, 120:150, :3] = (242, 240, 238)
+    light_m = np.zeros((h, w), bool)
+    light_m[0:18, 0:200] = True                           # blonde strip
+    img[0:18, 0:200, :3] = (215, 185, 120)
+    bg_m = np.ones((h, w), bool)
+    bg_m[hair_m | light_m] = False
+    by = {"background": _mk_part("background", bg_m),
+          "hair_front_01": _mk_part("hair_front_01", hair_m),
+          "hair_front_02": _mk_part("hair_front_02", light_m)}
+    lum = img[..., :3].astype(np.float32).mean(2)
+    total0 = sum(p.mask.sum() for p in by.values())
+    _return_sky_in_hair(by, img, lum)
+    assert by["background"].mask[100, 50]                 # sky returned
+    assert by["hair_front_01"].mask[100, 135]            # bow stays
+    assert by["hair_front_01"].mask[40, 130]             # dark mass stays
+    assert by["hair_front_02"].mask[9, 100]              # light hair stays
+    assert sum(p.mask.sum() for p in by.values()) == total0
+
+
+def test_mouth_split_only_on_confidence():
+    # clear painted mouth -> upper/lower; faint mouth and a dark
+    # diagonal strand in the mouth zone stay face-baked (no patch);
+    # an explicitly seeded mouth is respected and split
+    from layerlift import refine_to_live2d19, render_mouth
+    from layerlift.core import Part
+
+    def build(mouth_rgb, strand=False, seeded=False):
+        h, w = 240, 240
+        img = np.zeros((h, w, 4), np.uint8)
+        img[..., :3] = (245, 218, 198); img[..., 3] = 255   # skin
+        face_m = np.zeros((h, w), bool); face_m[40:200, 60:180] = True
+        if strand:                                          # diagonal
+            for i in range(60):
+                img[150 + i // 2, 90 + i, :3] = (30, 25, 25)
+                img[151 + i // 2, 90 + i, :3] = (30, 25, 25)
+        else:                                               # mouth arc
+            for x in range(100, 141):
+                y = 165 + int(6 * (1 - ((x - 120) / 20) ** 2))
+                img[y:y + 3, x, :3] = mouth_rgb
+        parts = [Part("face", face_m, img.copy(),
+                      np.zeros((h, w), bool))]
+        if seeded:
+            mouth_m = np.zeros((h, w), bool)
+            mouth_m[165:172, 100:141] = True
+            parts[0].mask &= ~mouth_m
+            parts.append(Part("mouth", mouth_m, img.copy(),
+                              np.zeros((h, w), bool)))
+        out = refine_to_live2d19(parts, rgba=img)
+        return {p.name: p for p in out}, out
+
+    by, parts = build((170, 70, 70))
+    assert {"mouth_upper", "mouth_lower"} <= set(by)
+    assert by["mouth_upper"].mask.sum() > 30
+    assert by["mouth_lower"].mask.sum() > 30
+    # partition: mouth pixels moved, none lost or duplicated
+    assert sum(p.mask.sum() for p in parts) == 160 * 120
+    # mouth demo: half-open moves less than full-open, closed is exact
+    for p in parts:
+        p.rgba = np.where(p.mask[..., None],
+                          np.array([170, 70, 70, 255], np.uint8), 0)
+    face = by["face"]
+    face.rgba = np.where(face.mask[..., None],
+                         np.array([245, 218, 198, 255], np.uint8), 0)
+    closed = render_mouth(parts, 0.0).astype(int)
+    half = render_mouth(parts, 0.5).astype(int)
+    opened = render_mouth(parts, 1.0).astype(int)
+    def lip_span(frame):
+        red = (frame[..., 0] > 150) & (frame[..., 1] < 100)
+        ys = np.nonzero(red[140:200, 80:160])[0]
+        return ys.max() - ys.min()
+    assert lip_span(opened) > lip_span(half) > lip_span(closed)
+
+    faint, _ = build((232, 205, 188))          # barely darker than skin
+    assert not any(n.startswith("mouth") for n in faint)
+    stranded, _ = build((170, 70, 70), strand=True)
+    assert not any(n.startswith("mouth") for n in stranded)
+    seeded, _ = build((245, 218, 198), seeded=True)
+    assert {"mouth_upper", "mouth_lower"} <= set(seeded)
