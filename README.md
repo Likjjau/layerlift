@@ -9,7 +9,7 @@ CPU only. No GPU, no API key, no model download, no paid service.**
 Existing routes are heavy: See-through needs ~12–16 GB VRAM, and the
 image-to-Live2D pipelines chain paid image APIs, a JVM rigging engine and
 Cubism Core. layerlift is the opposite trade: classical segmentation +
-diffusion occlusion-completion that runs anywhere (seconds on flat art;
+reflection occlusion-completion (补图) that runs anywhere (seconds on flat art;
 ~20 s measured on a detailed 1259×1259 painterly scene), and is
 honest about what it invents.
 
@@ -50,6 +50,9 @@ layerlift scene.png --preset live2d19 --face-box 600,400,960,640 --mouth -o out/
 # + sway.gif: seamless 2s puppet-pin pingpong loop (AE-tutorial style:
 # root pin fixed, hair strands lag + bend root->tip, skirt hem ripple)
 layerlift scene.png --preset live2d19 --face-box 600,400,960,640 --sway -o out/
+# + overall.gif: the whole idle in one seamless ~4s loop -- hair/
+# skirt/chain sway AND the blink in the same frames (not eyes-only)
+layerlift scene.png --preset live2d19 --face-box 600,400,960,640 --overall -o out/
 # dump the template, nudge points onto the actual features, rerun precise:
 layerlift scene.png --template-out seeds.json --face-box 600,400,960,640
 # or refine a coarse auto/seed split toward the 19 layers:
@@ -69,6 +72,7 @@ Output / 输出：
 - eyes split into `eye_r/l_white` + `eye_r/l_iris` + `eye_r/l_lash_upper/lower` (22 parts total on the swing scene) so a blink keyform is possible: upper lash travels down, iris clips to white. Classification is relative to the eye — on shadowed art the "white" is dark blue-grey and mostly invented completion under the iris (~80% on the swing scene, labelled in the manifest); a flat solid-colour eye stays honest iris-only. `--blink` writes a demo GIF; the closed-eye arc is the painted upper lash in motion, not a drawn closed eye
 - mouth splits into `mouth_upper`/`mouth_lower` only on evidence: a confident painted mouth line/blob centred in the lower face (clearly darker/more saturated than skin, much wider than tall), or an explicitly seeded `mouth`/`mouth_upper`/`mouth_lower`. Flat/simple art gets a movable mouth; a faint shadowed mouth or a diagonal hair strand stays face-baked instead of becoming a skin patch, and then no mouth parameters are emitted (`rig_plan.mouth.status: face_baked`). No mouth interior is invented: opening reveals completed face skin unless you paint/seed `mouth_interior`. `--mouth` writes the open/close demo GIF
 - `--sway` writes `sway.gif` (48 frames, ~24fps, 2s seamless pingpong loop) and `parameters.json` gains a `sway_plan` (per-part puppet pins root/mid/tip, amplitude, lag, roundness, root->tip travel). Motion follows the PS-split + AE puppet-pin workflow: root pins fixed, tip pins full amplitude, sine-sampled pingpong with easy ease (velocity zero at extremes), per-strand lag plus phase travel so bends run down the hair instead of swinging rigid, skirt hem ripple, body/arm drift, head parts share one rigid field so face/eyes/brows never tear, background still. The sway renderer extends the backdrop under the character (invented colour propagation, render-only; PSD layers untouched) so swaying parts never reveal transparency. Demo renderer, not Cubism keyforms/physics
+- `--overall` writes `overall.gif` (96 frames, ~24fps, ~4s seamless loop): two sway pingpong cycles with one blink (close fast, hold, open slower) inside them, eye layers blink-warped then carried by the rigid head sway field. Separate `--blink`/`--sway` GIFs each freeze the other system; this is the combined idle check
 - `character.physics3.json` — physics draft, one pendulum group per hair mass (front lighter, back longer/heavier). Import and tune in Cubism; unverified in runtime
 
 ## How it works / 原理
@@ -79,9 +83,16 @@ Output / 输出：
    growing from your points; watershed: edge-snapping flood (squared gradient + seed colours; seeds may add `strokes` polylines, `radius` for thin parts, per-part `bleed`) over the image
    gradient from your markers, boundaries snap to colour edges and
    every pixel lands in exactly one part. Original RGB is never altered.
-2. **Complete occlusions** — each part is extended *under* the parts drawn
-   in front of it by diffusion fill, so moving it in Cubism does not reveal
-   a hole. Completed pixels are counted and labelled in the manifest.
+2. **Complete occlusions (补图)** — lifting a part out exposes painting
+   that was never drawn (forehead under bangs, body under collar, scene
+   under the character). Each part is extended *under* the parts drawn in
+   front of it by continuing its own painting across the boundary:
+   shading gradient extrapolated along the boundary normal, strand/fold
+   texture reflected from inside the part (fading with depth), diffusion
+   only as fallback, and the background completed as a full plate under
+   the whole silhouette. Moving a part in Cubism reveals invented
+   painting, not a hole or a grey smear. Completed pixels are counted
+   and labelled in the manifest.
 3. **Refine edges** — colour guided filter at strand scale (pure numpy, painting as guide, radius 1) turns
    hard mask edges into soft alpha that follows painted edges instead of
    stair-stepping; fringe colour comes from the part's own pixels
@@ -93,8 +104,8 @@ Output / 输出：
 ## Honest limits / 说清楚的局限
 
 - **Completed areas are invented approximations**, not recovered artwork.
-  A flat image does not contain the forehead under the bangs; diffusion
-  fill gives you a plausible skin-coloured extension to rig against,
+  A flat image does not contain the forehead under the bangs; reflection
+  fill gives you a plausible skin-textured extension to rig against,
   not the artist's original. Check `completed_pct` per part.
 - **Auto naming is a heuristic** and will sometimes mislabel (front hair
   called "eyes"). Use seed mode when names/order matter — it is exact.
