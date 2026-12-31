@@ -772,6 +772,33 @@ def complete_part(rgba: np.ndarray, part: Part, front_masks: list[np.ndarray],
     if bleed < max(mask_c.shape):
         grow_zone = (_dilate(_erode(grow_zone, 2), 2) | bridge) \
             & under & ~mask_c
+    # detached invented islands: completion only grows under front
+    # parts, so where a thin front structure (swing chain links)
+    # passes *beside* a part rather than over it, the grow zone
+    # under each link is an island separated from the part by sky
+    # gaps -- hair_front_03 invented 1326px in 4 islands touching
+    # the hair 0-2px each, body 1429px beside the lower links.
+    # Those float in the layer as ghost links when the chain
+    # sways.  Real occlusion completion hugs the part along a
+    # border (face under bangs touches along ~1000px, body under
+    # collar ~400px); an island barely touching the mask is the
+    # front structure passing by, not painting hidden under it.
+    if grow_zone.any():
+        comp = _components(np.zeros(mask_c.shape, np.int32), grow_zone)
+        ids, counts = np.unique(comp[grow_zone], return_counts=True)
+        ring_touch = _dilate(mask_c, 1) & ~mask_c
+        for cid, size in zip(ids.tolist(), counts.tolist()):
+            if size < 12:
+                continue
+            touch = int((ring_touch & (comp == cid)).sum())
+            # touch scales with perimeter, not area: a ratio rule
+            # would drop the background's full plate (633k px
+            # touching along a ~6.5k perimeter).  Measured on the
+            # swing art, real completion touches at >=1.25*sqrt(size)
+            # (hair_side_l under front hair) and chain islands at
+            # <=0.62*sqrt(size) (body's 760px island, touch 17)
+            if touch < max(4.0, 0.9 * size ** 0.5):
+                grow_zone &= comp != cid
     # full-plate completion (background) keeps the whole silhouette:
     # the opening only rounds its corners into transparent notches
     if grow_zone.any():

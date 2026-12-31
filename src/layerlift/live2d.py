@@ -698,6 +698,236 @@ def _return_detached_accessory_strands(by_name, lum):
         acc.mask &= ~m
 
 
+def _reclaim_accessory_background_segments(by_name, lum):
+    """Reclaim chain segments the flood filed in ``background``.
+
+    The accessory template seeds one chain; the swing's other
+    chain passes behind the hair and re-emerges beside the
+    shoulder, where the flood gives it to the background (swing
+    art: a 762px link core at x547-576, y634-718, median
+    luminance 102 against sky ~172, touching hair_back above and
+    body below) -- it would stay painted on the backdrop while
+    the seeded chain sways.  A locally-dark component inside the
+    background that is thin, tall and link-filled (fill ratio
+    well under a solid bar: links have sky holes), at chain-like
+    luminance (backlit links run brighter than the seeded chain,
+    dark hair strands run far darker), and touching the
+    character at an end is that missing segment.  The core then
+    grows a few px into weaker local contrast to recover link
+    edges the strict core threshold shaved.
+
+    Segments that touch nothing need geometry instead of contact,
+    or they stay scenery (tree tips, distant poles).  Two shapes
+    of evidence, measured on the swing art: a segment *collinear*
+    with an accessory component's axis -- the far chain's top
+    links (1354px core, x679-714, y0-123) sit 2px off the axis
+    line of the shoulder segment reclaimed by contact, 633px
+    along it, the hair hiding the middle -- and a *parallel
+    cluster*: the swing's second rope is a straight bar parallel
+    to the seeded chain (angle within 3 degrees) whose strict
+    dark core breaks into 6 segments all ~100px to its side,
+    because the bar's local contrast (19-31) straddles the core
+    threshold.  Reclaiming only those fragments would tear the
+    bar when the accessory sways, so a cluster of >=3 parallel
+    segments at one offset reclaims its whole corridor (weaker
+    contrast, fitted line, extension past the end segments while
+    the bar lasts); a lone parallel segment is not evidence and
+    stays background.  Contact and collinear moves are each
+    capped at 25% of the accessory, the corridor at its whole
+    size; every pixel moves, none drops."""
+    from .core import _box_filter, _chamfer_distance, _components, _dilate
+    acc = by_name.get("accessory")
+    bg = by_name.get("background")
+    if acc is None or bg is None or acc.mask.sum() < 500 \
+            or not bg.mask.any():
+        return
+    char = np.zeros_like(bg.mask)
+    for name, part in by_name.items():
+        if name not in ("background", "accessory"):
+            char |= part.mask
+    if not char.any():
+        return
+    acc0 = int(acc.mask.sum())
+    acc_med = float(np.median(lum[acc.mask]))
+    local = _box_filter(lum, 15)
+    cond = bg.mask & (local - lum > 25)
+    if cond.sum() < 150:
+        return
+    comp = _components(np.zeros(lum.shape, np.int32), cond)
+    ids, counts = np.unique(comp[cond], return_counts=True)
+    max_w = max(24.0, 0.035 * lum.shape[1])
+
+    def axis_of(mask):
+        ys, xs = np.nonzero(mask)
+        pts = np.stack([xs, ys], 1).astype(np.float64)
+        cen = pts.mean(0)
+        cov = np.cov((pts - cen).T)
+        vals, vecs = np.linalg.eigh(cov)
+        axis = vecs[:, -1]
+        elong = float(np.sqrt(vals[-1] / max(vals[0], 1e-9)))
+        return cen, axis, elong, pts
+
+    # candidate cores: thin, tall, link-filled, chain luminance
+    cands = []
+    for cid, size in zip(ids.tolist(), counts.tolist()):
+        if size < 150:
+            continue
+        m = comp == cid
+        ys, xs = np.nonzero(m)
+        bw, bh = xs.max() - xs.min() + 1, ys.max() - ys.min() + 1
+        if bw > max_w or bh < 2.2 * bw or bh < 40:
+            continue  # wide mass or stub, not a chain segment
+        if not 0.15 <= size / (bw * bh) <= 0.45:
+            continue  # solid bar / scattered sparks, not links
+        med = float(np.median(lum[m]))
+        if not acc_med - 15 <= med <= acc_med + 55:
+            continue  # hair-dark or sky-pale, not chain luminance
+        cen, axis, elong, _ = axis_of(m)
+        cands.append({"mask": m, "size": size, "bw": bw,
+                      "cen": cen, "axis": axis, "elong": elong})
+    if not cands:
+        return
+
+    def take(cand, budget):
+        """Move a candidate core (+ weak-contrast edge grow)."""
+        m = cand["mask"] & bg.mask
+        if not m.any() or m.sum() > budget:
+            return 0
+        grow = bg.mask & (local - lum > 8) \
+            & (_chamfer_distance(m) <= 6.0)
+        if grow.sum() > 1.6 * cand["size"] or grow.sum() > budget:
+            grow = m
+        bg.mask &= ~grow
+        acc.mask |= grow
+        cand["taken"] = True
+        return int(grow.sum())
+
+    def acc_axes():
+        acomp = _components(np.zeros(lum.shape, np.int32), acc.mask)
+        aids, acounts = np.unique(acomp[acc.mask], return_counts=True)
+        out = []
+        for cid, size in zip(aids.tolist(), acounts.tolist()):
+            if size < 150:
+                continue
+            cen, axis, elong, _ = axis_of(acomp == cid)
+            out.append((size, cen, axis, elong))
+        return sorted(out, reverse=True)
+
+    # 1. contact: segment touching the character at an end
+    budget = 0.25 * acc0
+    for cand in cands:
+        ring = _dilate(cand["mask"], 1) & ~cand["mask"]
+        if (ring & char).sum() >= 8:
+            budget -= take(cand, budget)
+
+    # 2. collinear: on an accessory component's axis line, beyond
+    #    a gap (the occluder hides the middle of the strand)
+    axes = acc_axes()
+    budget = 0.25 * acc0
+    for cand in cands:
+        if cand.get("taken") or cand["elong"] < 2.5:
+            continue
+        for _, acen, aaxis, aelong in axes:
+            if aelong < 3.0:
+                continue
+            cosang = abs(float(cand["axis"] @ aaxis))
+            if cosang < 0.9976:  # >4 degrees off parallel
+                continue
+            perp = abs(float(np.cross(aaxis, cand["cen"] - acen)))
+            # within one strand width of the axis line: the
+            # reference segment's own core can bend where it
+            # borders returned sky (swing shoulder core grew
+            # 762->826px into the sky wedge's shadow edge and
+            # its axis swung 2px -> 23px off the top segment,
+            # bw 36) -- 0.35*bw lost the whole top chain, while
+            # a parallel strand sits ~100px away, far outside
+            if perp <= max(10.0, 0.8 * cand["bw"]):
+                budget -= take(cand, budget)
+                break
+
+    # 3. parallel cluster: >=3 segments parallel to the main
+    #    accessory axis at one offset = a second strand; reclaim
+    #    its whole corridor, not just the strict-core fragments
+    axes = acc_axes()
+    if not axes:
+        return
+    _, mcen, maxis, _ = axes[0]
+    pool = []
+    for cand in cands:
+        if cand.get("taken") or cand["elong"] < 2.5:
+            continue
+        cosang = abs(float(cand["axis"] @ maxis))
+        if cosang < 0.9981:  # >3.5 degrees off parallel
+            continue
+        cand["perp"] = float(np.cross(maxis, cand["cen"] - mcen))
+        pool.append(cand)
+    pool.sort(key=lambda c: c["perp"])
+    clusters = []
+    for i, cand in enumerate(pool):
+        group = [c for c in pool[i:]
+                 if c["perp"] - cand["perp"] <= 30.0]
+        if len(group) >= 3 and sum(c["size"] for c in group) >= 500:
+            clusters.append(group)
+    if not clusters:
+        return
+    # the cluster with the most core evidence wins; one corridor
+    group = max(clusters, key=lambda g: sum(c["size"] for c in g))
+    cores = np.zeros_like(bg.mask)
+    for cand in group:
+        cores |= cand["mask"]
+    cen, axis, _, pts = axis_of(cores)
+    if axis[1] < 0:
+        axis = -axis
+    along_pts = (pts - cen) @ axis
+    span = float(along_pts.max() - along_pts.min())
+    lo = float(along_pts.min()) - 0.75 * span
+    hi = float(along_pts.max()) + 0.75 * span
+    yy, xx = np.mgrid[0:lum.shape[0], 0:lum.shape[1]]
+    rel = np.stack([xx - cen[0], yy - cen[1]], -1).astype(np.float32)
+    along = rel @ axis.astype(np.float32)
+    perp = np.abs(rel @ np.array([-axis[1], axis[0]], np.float32))
+    half_w = min(14.0, max(6.0, 0.008 * lum.shape[1]))
+    corridor = bg.mask & (perp <= half_w) & (local - lum > 8) \
+        & (along >= lo) & (along <= hi)
+    corridor |= cores & bg.mask
+    if not corridor.any() or corridor.sum() > acc0:
+        return
+    med = float(np.median(lum[corridor]))
+    if not acc_med - 15 <= med <= acc_med + 55:
+        return  # corridor median is not chain luminance
+    # continuity: the bar must actually run the corridor, not be
+    # three unrelated scraps that happen to share an offset
+    bins = np.floor((along[corridor] - lo) / 10.0).astype(int)
+    occupied = np.unique(bins)
+    if len(occupied) < 3 or \
+            len(occupied) < 0.75 * (occupied.max() - occupied.min() + 1):
+        return
+    bg.mask &= ~corridor
+    acc.mask |= corridor
+    for cand in group:
+        cand["taken"] = True
+    # corridor overshoot: the extension past the end segments
+    # also grabs dark scenery strokes that happen to lie inside
+    # the fitted corridor (swing art: 159+48px of bush at lum
+    # 28/36 west of the skirt, below where the rope ends behind
+    # it, detached from the rope itself).  A corridor component
+    # that touches no core segment and runs far darker than
+    # chain luminance (the candidate gate already refuses cores
+    # below acc_med-15) is scenery, not bar: it returns to
+    # background.  Components touching a core are the bar and
+    # its weak-contrast edges, however dark their shadow side.
+    comp = _components(np.zeros(lum.shape, np.int32), corridor)
+    ids, counts = np.unique(comp[corridor], return_counts=True)
+    core_ring = _dilate(cores, 1)
+    for cid, size in zip(ids.tolist(), counts.tolist()):
+        m = comp == cid
+        if (m & core_ring).any():
+            continue
+        if float(np.median(lum[m])) >= acc_med - 15:
+            continue
+        acc.mask &= ~m
+        bg.mask |= m
+
 def _return_bright_hair_fragments(by_name, lum, skin_med):
     """Return neck/collar fragments baked into front hair.
 
@@ -767,21 +997,28 @@ def _return_sky_in_hair(by_name, rgba, lum):
     sky/firework component west of the hair tips (median luminance
     145, hair median 31) and hair_back held sky patches below the
     tips -- those layers would swing a slab of sky with the hair
-    physics.  A pixel far brighter than its (dark) hair part and
-    more than 3.5px from the part's dark core is not a rim
-    highlight (highlights hug the core and stay); it moves only
-    when its whole component's median colour is close to the
-    background's median colour, so a white/coloured hair ornament
-    enclosed in dark hair stays hair.  Light hair (median > 45)
-    is skipped entirely -- bright is its own colour.  Capped at
+    physics.  The same flood wedge lands in dark clothing: the
+    swing coat (``body``, median luminance 7) held a 2.5k-px sky
+    wedge above the shoulder (lum 162, colour 8 from the sky
+    touching it) that would sway with the body.  A pixel far
+    brighter than its (dark) part and more than 3.5px from the
+    part's dark core is not a rim highlight (highlights hug the
+    core and stay); it moves only when its whole component's
+    median colour matches the background -- the local ring
+    median (< 50, sky matches neighbouring sky) or the global
+    background median (< 70, for a bright sky gap beside dark
+    cloud shadow).  A white sleeve or hair ornament matches
+    neither.  Light parts (median > 45) are
+    skipped entirely -- bright is their own colour.  Capped at
     25% of a part; every pixel moves, none drops."""
-    from .core import _chamfer_distance, _components
+    from .core import _chamfer_distance, _components, _dilate
     bg = by_name.get("background")
     if bg is None or not bg.mask.any():
         return
     rgb = rgba[..., :3].astype(np.float32)
     bg_med = np.median(rgb[bg.mask], axis=0)
-    for name in [n for n in by_name if n.startswith("hair")]:
+    for name in [n for n in by_name
+                 if n.startswith("hair") or n in ("body", "skirt")]:
         part = by_name[name]
         if not part.mask.any():
             continue
@@ -789,23 +1026,269 @@ def _return_sky_in_hair(by_name, rgba, lum):
         if med > 45:
             continue  # light hair: bright pixels are the hair itself
         core = part.mask & (lum < med + 25)
-        if core.sum() < 0.3 * part.mask.sum():
+        if core.sum() >= 0.3 * part.mask.sum():
+            cand = part.mask & (lum > max(90.0, med + 60)) \
+                & (_chamfer_distance(core) > 3.5)
+            if cand.any() and cand.sum() <= 0.25 * part.mask.sum():
+                comp = _components(np.zeros(lum.shape, np.int32), cand)
+                ids, counts = np.unique(comp[cand], return_counts=True)
+                move = np.zeros_like(cand)
+                for cid, size in zip(ids.tolist(), counts.tolist()):
+                    m = comp == cid
+                    comp_med = np.median(rgb[m], axis=0)
+                    ring_bg = _dilate(m, 1) & ~m & bg.mask
+                    # either match counts: the sky actually
+                    # touching it (a global median mixes trees/
+                    # shadow into the sky and misses bright
+                    # firework wedges), or the global background
+                    # (the touching ring can be dark cloud/strand
+                    # shadow beside a bright sky gap -- swing
+                    # hair east edge, local distance 81-147,
+                    # global 20-44).  A white sleeve/ornament
+                    # matches neither.
+                    if float(np.linalg.norm(
+                            comp_med - bg_med)) < 70:
+                        move |= m
+                    elif ring_bg.sum() >= 5:
+                        local_med = np.median(rgb[ring_bg], axis=0)
+                        if float(np.linalg.norm(
+                                comp_med - local_med)) < 50:
+                            move |= m
+                if move.any():
+                    part.mask &= ~move
+                    bg.mask |= move
+        # detached bright islands the pixel rule cannot reach: a
+        # small component of the hair mask floating in sky (swing
+        # art: 59px at lum 79 in hair_front_01, 36px at lum 125
+        # in hair_front_03, each ringed only by background) is a
+        # sky/firework gap between strands, not hair -- the pixel
+        # rule missed them on luminance (79 < 90) and on distance
+        # to the dark core (the 36px island hugs a strand).  An
+        # ornament enclosed in hair touches the main mass and is
+        # part of its component; a neck/collar fragment touches
+        # face/collar.  Only an island whose ring is background,
+        # far brighter than the hair mass, moves.  Hair only: a
+        # detached bright clothing fragment is not judged here.
+        if not name.startswith("hair"):
             continue
-        cand = part.mask & (lum > max(90.0, med + 60)) \
-            & (_chamfer_distance(core) > 3.5)
-        if not cand.any() or cand.sum() > 0.25 * part.mask.sum():
-            continue  # implausible volume: guess nothing
-        comp = _components(np.zeros(lum.shape, np.int32), cand)
-        ids, counts = np.unique(comp[cand], return_counts=True)
-        move = np.zeros_like(cand)
+        comp = _components(np.zeros(lum.shape, np.int32), part.mask)
+        ids, counts = np.unique(comp[part.mask], return_counts=True)
+        if len(ids) < 2:
+            continue
+        main = ids[np.argmax(counts)]
         for cid, size in zip(ids.tolist(), counts.tolist()):
+            if cid == main or size < 20 or size > 400:
+                continue
             m = comp == cid
-            comp_med = np.median(rgb[m], axis=0)
-            if float(np.linalg.norm(comp_med - bg_med)) < 70:
-                move |= m
-        if move.any():
-            part.mask &= ~move
-            bg.mask |= move
+            if float(np.median(lum[m])) < med + 40:
+                continue  # dark detached strand: hair, wherever it sits
+            ring = _dilate(m, 1) & ~m
+            bg_touch = int((ring & bg.mask).sum())
+            other_touch = max(
+                (int((ring & q.mask).sum())
+                 for n, q in by_name.items()
+                 if n not in (name, "background")), default=0)
+            if bg_touch >= 15 and other_touch <= 4:
+                part.mask &= ~m
+                bg.mask |= m
+
+
+def _return_misplaced_face_strands(by_name, lum):
+    """Return face-area strands the flood filed in the wrong hair.
+
+    Two swing-art cases, both detached components (the donor's
+    main mass never moves, every pixel moves, none drops):
+
+    * A 151px cheek strand bundle landed in ``hair_back`` --
+      behind the face layer, so it showed through a face-shaped
+      hole and face completion could not invent skin under it
+      (completion only grows under parts in *front*).  A small
+      detached back-hair component ringed by face (touching face
+      >=25px, background <=5px) is a front strand, not back hair:
+      it moves to the front/side hair it touches most.
+    * The painted eye_r lower-lash/shadow strip (229px, y492-497)
+      split between hair_front_01/02 as wide thin horizontal
+      strips hugging the eye's bottom edge, touching face -- it
+      would swing with the bangs instead of travelling with the
+      blink.  A detached front-hair strip that wide and thin
+      (w>=15, h<=8, w>=3h) directly under an eye moves into that
+      eye part, where the eye-detail split classifies its bottom
+      band as lash_lower.  Diagonal cheek strands are tall, not
+      wide-thin, and stay hair.
+    * The mirror image above the eye: eyelid-shadow strips
+      between brow and upper lash (swing art: four detached
+      wide-thin strips, 57-167px, in hair_front_01/03, touching
+      brow and eye) would swing with the bangs while the eye
+      blinks under them.  A detached wide-thin front-hair strip
+      in the brow-eye gap, mostly within the eye's column span
+      and touching brow/eye, is eyelid: it moves to ``face``.
+      Bangs tips hanging over the eye are tall strands, not
+      wide-thin strips, and stay hair.
+    * Forehead skin triangles between bangs strands, attached
+      to the front-hair mass so no detached-component rule sees
+      them (swing art: ~1.05k px of lum 50-65 skin inside hair
+      of median 10-21, in patches up to 261px).  A bright core
+      (lum above both hair median+28 and skin median-38) that
+      fills its bbox like an area (fill>=0.25, w/h>=8 -- strand
+      highlights are thin lines), sits in the forehead zone
+      above the brows within the face span, reaches down toward
+      the brow line and touches no background, is skin showing
+      between strands: it moves to ``face``, leaving the strand
+      fringe in hair.  Capped at 5% of the face.
+    """
+    from .core import _components, _dilate
+    face = by_name.get("face")
+    if face is None or not face.mask.any():
+        return
+    bg = by_name.get("background")
+    front_hair = [n for n in by_name
+                  if n.startswith("hair_front") or n.startswith("hair_side")]
+    back = by_name.get("hair_back")
+    if back is not None and back.mask.any() and front_hair:
+        comp = _components(np.zeros(lum.shape, np.int32), back.mask)
+        ids, counts = np.unique(comp[back.mask], return_counts=True)
+        # back hair legitimately has two masses (both sides of the
+        # head); only small detached pieces are candidates
+        for cid, size in zip(ids.tolist(), counts.tolist()):
+            if size < 20 or size > 600 or size > 0.05 * back.mask.sum():
+                continue
+            m = comp == cid
+            ring = _dilate(m, 1) & ~m
+            if (ring & face.mask).sum() < 25:
+                continue
+            if bg is not None and (ring & bg.mask).sum() > 5:
+                continue  # silhouette strand against sky: back hair
+            touching = [(int((ring & by_name[n].mask).sum()), n)
+                        for n in front_hair]
+            touching = [t for t in touching if t[0] >= 5]
+            if not touching:
+                continue
+            by_name[max(touching)[1]].mask |= m
+            back.mask &= ~m
+    eyes = [(n, by_name[n]) for n in ("eye_r", "eye_l")
+            if by_name.get(n) is not None and by_name[n].mask.any()]
+    if not eyes:
+        return
+    eye_boxes = []
+    for name, part in eyes:
+        ys, xs = np.nonzero(part.mask)
+        eye_boxes.append((name, part, int(xs.min()), int(ys.min()),
+                          int(xs.max()), int(ys.max())))
+    for donor_name in [n for n in by_name if n.startswith("hair_front")]:
+        donor = by_name[donor_name]
+        if not donor.mask.any():
+            continue
+        comp = _components(np.zeros(lum.shape, np.int32), donor.mask)
+        ids, counts = np.unique(comp[donor.mask], return_counts=True)
+        main = ids[np.argmax(counts)]
+        for cid, size in zip(ids.tolist(), counts.tolist()):
+            if cid == main or size < 20 or size > 600:
+                continue
+            m = comp == cid
+            ys, xs = np.nonzero(m)
+            bw, bh = xs.max() - xs.min() + 1, ys.max() - ys.min() + 1
+            if bw < 15 or bh > 8 or bw < 3 * bh:
+                continue  # not a horizontal lash strip
+            ring = _dilate(m, 1) & ~m
+            if (ring & face.mask).sum() < 15:
+                continue
+            for _name, eye, ex0, _ey0, ex1, ey1 in eye_boxes:
+                # strip sits at the eye's bottom edge, mostly
+                # within the eye's column span
+                overlap_x = min(xs.max(), ex1) - max(xs.min(), ex0) + 1
+                if abs(int(ys.min()) - ey1) <= 6 and overlap_x >= 0.6 * bw:
+                    eye.mask |= m
+                    donor.mask &= ~m
+                    break
+    # eyelid-shadow strips in the brow-eye gap -> face, then
+    # forehead skin patches attached to the front-hair mass
+    brow_boxes = {}
+    for eye_name, brow_name in (("eye_r", "brow_r"),
+                                ("eye_l", "brow_l")):
+        brow = by_name.get(brow_name)
+        if brow is not None and brow.mask.any():
+            bys, _bxs = np.nonzero(brow.mask)
+            brow_boxes[eye_name] = (brow, int(bys.min()),
+                                    int(bys.max()))
+    if brow_boxes:
+        for donor_name in [n for n in by_name
+                           if n.startswith("hair_front")]:
+            donor = by_name[donor_name]
+            if not donor.mask.any():
+                continue
+            comp = _components(np.zeros(lum.shape, np.int32),
+                               donor.mask)
+            ids, counts = np.unique(comp[donor.mask],
+                                    return_counts=True)
+            main = ids[np.argmax(counts)]
+            for cid, size in zip(ids.tolist(), counts.tolist()):
+                if cid == main or size < 25 or size > 600:
+                    continue
+                m = comp == cid
+                ys, xs = np.nonzero(m)
+                bw = xs.max() - xs.min() + 1
+                bh = ys.max() - ys.min() + 1
+                if bw < 15 or bh > 10 or bw < 2.5 * bh:
+                    continue  # bangs tip / strand, not an eyelid
+                ring = _dilate(m, 1) & ~m
+                for eye_name, eye, ex0, ey0, ex1, _ey1 in eye_boxes:
+                    if eye_name not in brow_boxes:
+                        continue
+                    brow, brow_top, _brow_bot = brow_boxes[eye_name]
+                    overlap_x = min(xs.max(), ex1) \
+                        - max(xs.min(), ex0) + 1
+                    if overlap_x < 0.6 * bw:
+                        continue
+                    if ys.min() < brow_top - 2 \
+                            or ys.max() > ey0 + 10:
+                        continue  # not in the brow-eye gap
+                    if (ring & brow.mask).sum() \
+                            + (ring & eye.mask).sum() < 15:
+                        continue
+                    face.mask |= m
+                    donor.mask &= ~m
+                    break
+        # forehead skin between bangs strands -> face
+        skin_med = float(np.median(lum[face.mask]))
+        fys, fxs = np.nonzero(face.mask)
+        face_h = int(fys.max() - fys.min() + 1)
+        brow_top = min(v[1] for v in brow_boxes.values())
+        brow_bot = max(v[2] for v in brow_boxes.values())
+        budget = 0.05 * face.mask.sum()
+        for donor_name in [n for n in by_name
+                           if n.startswith("hair_front")]:
+            donor = by_name[donor_name]
+            if not donor.mask.any() or budget <= 0:
+                continue
+            hair_med = float(np.median(lum[donor.mask]))
+            cand = donor.mask & (lum > max(hair_med + 28,
+                                           skin_med - 38))
+            if not cand.any():
+                continue
+            comp = _components(np.zeros(lum.shape, np.int32), cand)
+            ids, counts = np.unique(comp[cand], return_counts=True)
+            for cid, size in zip(ids.tolist(), counts.tolist()):
+                if size < 40 or size > budget:
+                    continue
+                m = comp == cid
+                ys, xs = np.nonzero(m)
+                bw = xs.max() - xs.min() + 1
+                bh = ys.max() - ys.min() + 1
+                if bw < 8 or bh < 8 or size < 0.25 * bw * bh:
+                    continue  # strand highlight line, not skin area
+                if not (fxs.min() <= xs.mean() <= fxs.max()):
+                    continue
+                if not (brow_top - 0.4 * face_h <= ys.mean()
+                        <= brow_bot):
+                    continue
+                if ys.max() < brow_top - 0.15 * face_h:
+                    continue  # high on the bangs: highlight patch
+                ring = _dilate(m, 1) & ~m
+                if bg is not None and (ring & bg.mask).sum() > 0:
+                    continue  # sky gap between strands
+                face.mask |= m
+                donor.mask &= ~m
+                budget -= size
 
 
 def _clean_face_features(by_name, rgba):
@@ -887,6 +1370,7 @@ def _clean_face_features(by_name, rgba):
     _reclaim_accessory_envelope(by_name, lum)
     _reclaim_accessory_components(by_name, lum)
     _return_detached_accessory_strands(by_name, lum)
+    _reclaim_accessory_background_segments(by_name, lum)
     _move_face_intrusions(by_name, lum, skin_med)
     # stray strands in the face -> front hair cluster by x-third
     strands = face.mask & (local - lum > 12) & (lum < skin_med - 12)
@@ -914,6 +1398,9 @@ def _clean_face_features(by_name, rgba):
     # against collar/sky), and only then do they exist as the
     # detached bright components this returns
     _return_bright_hair_fragments(by_name, lum, skin_med)
+    # last, before the eye-detail split: cheek strands filed in
+    # back hair and the lower-lash strip filed in front hair
+    _return_misplaced_face_strands(by_name, lum)
 
 
 def _cap_lash_runs(line: np.ndarray, top: bool, cap: int) -> np.ndarray:
@@ -1120,6 +1607,88 @@ def _split_eye_detail(mask: np.ndarray, rgba: np.ndarray):
     if out["lash_upper"].sum() < 0.02 * total:
         out["iris"] |= out.pop("lash_upper")
     return {k: m for k, m in out.items() if m.any()}
+
+
+def _return_eye_top_fragments(by_name, subs, lum=None):
+    """Return iris/white fragments filed above the upper lash line.
+
+    The watershed eye mask can reach above the painted eye into
+    the eyelid/bangs shadow (swing eye_l: a detached 107px iris
+    component at the outer top corner and a detached 60px white
+    component, 98-100% of their pixels above the lash_upper top
+    edge in their columns, touching hair/face).  Left in the eye
+    they squash/fade with the blink and grow completion discs
+    over the eyelid.  The upper lash is the eye's top edge: a
+    detached white/iris component sitting above it is eyelid,
+    forehead or bangs, and moves to whichever of face/hair/brow
+    it touches most -- except a wide-thin area-filled strip
+    brighter than the hair it touches: that is the eyelid-shadow
+    strip itself (the swing 107px fragment is the outer
+    continuation of the eyelid strip the misplaced-strand pass
+    already returned to face, separated from it by one strand,
+    so it touches hair/brow and no face at all; most-touching
+    filed it in hair_front_03 to swing with the bangs).  A dark
+    wide-thin strand at hair luminance still goes to hair.
+    The main component of each sub-layer and anything at/below
+    the lash line never moves; every pixel moves between
+    parts, none drops."""
+    from .core import _components, _dilate
+    lash = subs.get("lash_upper")
+    if lash is None or not lash.any():
+        return
+    top = np.full(lash.shape[1], 10 ** 9)
+    for x in range(lash.shape[1]):
+        ys = np.nonzero(lash[:, x])[0]
+        if len(ys):
+            top[x] = ys.min()
+    targets = [n for n in by_name
+               if n == "face" or n.startswith(("hair", "brow"))]
+    if not targets:
+        return
+    for suffix in ("white", "iris"):
+        mask = subs.get(suffix)
+        if mask is None or not mask.any():
+            continue
+        comp = _components(np.zeros(mask.shape, np.int32), mask)
+        ids, counts = np.unique(comp[mask], return_counts=True)
+        if len(ids) < 2:
+            continue
+        main = ids[np.argmax(counts)]
+        for cid, size in zip(ids.tolist(), counts.tolist()):
+            if cid == main or size < 25:
+                continue
+            m = comp == cid
+            ys, xs = np.nonzero(m)
+            if (top[xs] < 10 ** 9).mean() < 0.5:
+                continue  # no lash line to judge against
+            if (ys < top[xs]).mean() < 0.8:
+                continue  # at/below the lash: eye detail, stays
+            ring = _dilate(m, 1) & ~m
+            touching = [(int((ring & by_name[n].mask).sum()), n)
+                        for n in targets]
+            touching = [t for t in touching if t[0] >= 5]
+            if not touching:
+                continue
+            dest = max(touching)[1]
+            bw = int(xs.max() - xs.min() + 1)
+            bh = int(ys.max() - ys.min() + 1)
+            if "face" in by_name and bw >= 15 and bh <= 10 \
+                    and bw >= 2.5 * bh \
+                    and size >= 0.4 * bw * bh:
+                # eyelid strip, not a strand: area-filled and
+                # brighter than the hair it touches (a painted
+                # strand sits at hair luminance)
+                hair_touch = [n for _c, n in touching
+                              if n.startswith("hair")]
+                if lum is None or not hair_touch or float(
+                        np.median(lum[m])) > min(
+                        float(np.median(lum[by_name[n].mask]))
+                        for n in hair_touch) + 12:
+                    dest = "face"
+            by_name[dest].mask |= m
+            subs[suffix] = subs[suffix] & ~m
+        if not subs[suffix].any():
+            del subs[suffix]
 
 
 def _split_mouth(mask: np.ndarray):
@@ -1346,6 +1915,9 @@ def refine_to_live2d19(parts, rgba=None):
                     face_part.mask &= ~reclaim
                     part.mask |= reclaim
             subs = _split_eye_detail(part.mask, rgba)
+            _return_eye_top_fragments(
+                by_name, subs,
+                rgba[..., :3].astype(np.float32).mean(2))
             if len(subs) == 1 and "iris" in subs:
                 part.name = f"{eye}_iris"
                 by_name[part.name] = by_name.pop(eye)
