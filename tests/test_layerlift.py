@@ -1270,3 +1270,365 @@ def test_eye_white_specks_and_completion_stays_in_eye():
         c = f[box][..., :3]
         return int(((c[..., 2] > 150) & (c[..., 0] < 90)).sum())
     assert blue(shut_f) < 0.1 * blue(open_f)
+
+
+def test_completion_drops_detached_islands_beside_thin_front_part():
+    # a chain-like front structure passing *beside* a part: the grow
+    # zone under its detached links is invented islands barely
+    # touching the part (ghost links when the chain sways) and must
+    # drop, while completion under a front part overlapping the
+    # part's edge (real occlusion) stays
+    from layerlift.core import Part, complete_part
+    img = np.zeros((120, 160, 4), np.uint8)
+    img[..., :3] = (40, 60, 80); img[..., 3] = 255
+    mask = np.zeros((120, 160), bool); mask[20:100, 20:70] = True
+    front = np.zeros((120, 160), bool)
+    front[20:100, 60:85] = True          # overlaps edge: real occlusion
+    front[30:55, 95:115] = True          # detached link beside the part
+    front[70:95, 95:115] = True          # another link, sky gap between
+    part = Part("hair", mask, np.zeros((120, 160, 4), np.uint8),
+                np.zeros_like(mask))
+    complete_part(img, part, [front], bleed=40)
+    assert part.completed_mask[60, 75]           # under overlap: kept
+    assert not part.completed_mask[40, 105]      # island: dropped
+    assert not part.completed_mask[80, 105]      # island: dropped
+    assert part.completed_px > 500
+
+
+def test_misplaced_face_strands_return():
+    # cheek strand bundle filed in hair_back (behind face) moves to
+    # front hair; wide-thin lower-lash strip filed in front hair
+    # moves into the eye; a diagonal cheek strand stays hair and a
+    # back-hair silhouette strand against sky stays back hair
+    from layerlift.live2d import _return_misplaced_face_strands
+    h = w = 240
+    lum = np.full((h, w), 180.0, np.float32)
+    face_m = np.zeros((h, w), bool); face_m[40:200, 60:180] = True
+    eye_m = np.zeros((h, w), bool); eye_m[80:105, 85:135] = True
+    face_m &= ~eye_m
+    back_m = np.zeros((h, w), bool)
+    back_m[40:200, 180:210] = True               # main back mass
+    back_m[130:150, 140:150] = True              # cheek bundle in back
+    back_m[60:110, 30:38] = True                 # silhouette vs sky
+    face_m[130:150, 140:150] = False
+    front_m = np.zeros((h, w), bool)
+    front_m[40:75, 60:180] = True                # bangs main mass
+    front_m[106:110, 88:132] = True              # lower-lash strip
+    front_m[128:152, 150:153] = True             # strand touching bundle
+    for i in range(40):                          # diagonal cheek strand
+        front_m[120 + i, 172 - i // 2:175 - i // 2] = True
+    face_m &= ~front_m
+    bg_m = np.ones((h, w), bool)
+    bg_m[40:200, 30:210] = False
+    by = {"face": _mk_part("face", face_m),
+          "eye_r": _mk_part("eye_r", eye_m),
+          "hair_back": _mk_part("hair_back", back_m),
+          "hair_front_03": _mk_part("hair_front_03", front_m),
+          "background": _mk_part("background", bg_m)}
+    total0 = sum(p.mask.sum() for p in by.values())
+    _return_misplaced_face_strands(by, lum)
+    assert by["hair_front_03"].mask[140, 145]    # bundle -> front hair
+    assert not by["hair_back"].mask[140, 145]
+    assert by["eye_r"].mask[108, 110]            # lash strip -> eye
+    assert by["hair_front_03"].mask[140, 163]    # diagonal strand stays
+    assert by["hair_back"].mask[85, 34]          # silhouette stays back
+    assert sum(p.mask.sum() for p in by.values()) == total0
+
+
+def test_eyelid_strip_and_forehead_skin_return_to_face():
+    # eyelid-shadow strip filed in front hair between brow and
+    # eye, and a forehead skin patch attached to the bangs mass,
+    # both move to face; a tall bangs tip over the eye, a bright
+    # highlight patch high on the bangs and a narrow bright
+    # sliver between strands stay hair
+    from layerlift.live2d import _return_misplaced_face_strands
+    h = w = 240
+    lum = np.full((h, w), 180.0, np.float32)
+    face_m = np.zeros((h, w), bool); face_m[60:200, 60:180] = True
+    lum[face_m] = 160.0
+    eye_m = np.zeros((h, w), bool); eye_m[95:120, 85:135] = True
+    brow_m = np.zeros((h, w), bool); brow_m[82:86, 85:135] = True
+    front_m = np.zeros((h, w), bool)
+    front_m[20:80, 60:180] = True                # bangs main mass
+    front_m[86:92, 90:120] = True                # eyelid strip
+    front_m[86:112, 128:133] = True              # tall bangs tip
+    lum[front_m] = 20.0
+    lum[55:75, 95:125] = 150.0                   # forehead skin
+    lum[25:40, 95:125] = 150.0                   # highlight patch
+    lum[55:75, 150:154] = 150.0                  # narrow sliver
+    face_m &= ~eye_m & ~brow_m & ~front_m
+    bg_m = np.ones((h, w), bool)
+    bg_m[20:200, 60:180] = False
+    by = {"face": _mk_part("face", face_m),
+          "eye_r": _mk_part("eye_r", eye_m),
+          "brow_r": _mk_part("brow_r", brow_m),
+          "hair_front_01": _mk_part("hair_front_01", front_m),
+          "background": _mk_part("background", bg_m)}
+    total0 = sum(p.mask.sum() for p in by.values())
+    _return_misplaced_face_strands(by, lum)
+    assert by["face"].mask[89, 110]              # eyelid -> face
+    assert not by["hair_front_01"].mask[89, 110]
+    assert by["face"].mask[65, 110]              # forehead -> face
+    assert not by["hair_front_01"].mask[65, 110]
+    assert by["hair_front_01"].mask[100, 130]    # bangs tip stays
+    assert by["hair_front_01"].mask[32, 110]     # highlight stays
+    assert by["hair_front_01"].mask[65, 152]     # sliver stays
+    assert sum(p.mask.sum() for p in by.values()) == total0
+
+
+def test_accessory_background_chain_segment_reclaimed():
+    # the swing's far chain, filed in background beside the
+    # shoulder, returns to accessory; thin scenery touching
+    # nothing, a wide cloud mass and a hair-dark strand stay put
+    from layerlift.live2d import _reclaim_accessory_background_segments
+    h = w = 320
+    lum = np.full((h, w), 220.0, np.float32)          # sky
+    bg_m = np.ones((h, w), bool)
+    acc_m = np.zeros((h, w), bool)
+    acc_m[20:170, 280:300] = True                     # seeded chain
+    lum[acc_m] = 57.0
+    body_m = np.zeros((h, w), bool)
+    body_m[224:320, 90:230] = True                    # shoulder/body
+    body_m[150:224, 78:96] = True                     # shoulder beside chain
+    lum[body_m] = 55.0
+    hair_m = np.zeros((h, w), bool)
+    hair_m[60:124, 90:210] = True                    # hair mass
+    lum[hair_m] = 35.0
+    # far chain in background: link blocks with sky holes,
+    # hair above, body below
+    chain = np.zeros((h, w), bool)
+    for i, y in enumerate(range(124, 224, 18)):
+        x = 96 + (4 if i % 2 else 0)
+        chain[y:y + 9, x:x + 11] = True
+    chain[124:224, 101] = True                        # link bridges
+    lum[chain] = 102.0
+    # decoys, all painted into the background mask
+    tree = np.zeros((h, w), bool)                     # thin, touches nil
+    for i, y in enumerate(range(124, 224, 18)):
+        x = 30 + (4 if i % 2 else 0)
+        tree[y:y + 9, x:x + 11] = True
+    tree[124:224, 35] = True
+    lum[tree] = 85.0
+    cloud = np.zeros((h, w), bool)                    # wide mass
+    cloud[150:200, 150:250] = True
+    lum[cloud] = 90.0
+    strand = np.zeros((h, w), bool)                   # hair-dark, touching
+    for y in range(124, 224, 18):
+        strand[y:y + 9, 216:227] = True
+    strand[124:224, 221] = True
+    lum[strand] = 25.0
+    for m in (acc_m, body_m, hair_m):
+        bg_m &= ~m
+    by = {"background": _mk_part("background", bg_m),
+          "accessory": _mk_part("accessory", acc_m),
+          "body": _mk_part("body", body_m),
+          "hair_back": _mk_part("hair_back", hair_m)}
+    total0 = sum(p.mask.sum() for p in by.values())
+    _reclaim_accessory_background_segments(by, lum)
+    assert by["accessory"].mask[127, 100]       # far chain reclaimed
+    assert not by["background"].mask[127, 100]
+    assert by["background"].mask[127, 35]       # tree tip stays scenery
+    assert by["background"].mask[175, 200]      # cloud stays background
+    assert by["background"].mask[127, 220]      # dark strand stays put
+    assert sum(p.mask.sum() for p in by.values()) == total0
+
+
+def test_accessory_collinear_and_parallel_rope_reclaimed():
+    # segments touching nothing need geometry: a top segment
+    # collinear with the contact-reclaimed far chain (hair hides
+    # the middle) and a parallel rope whose strict core breaks
+    # into >=3 segments at one offset reclaim whole; a lone
+    # parallel decoy stays scenery
+    from layerlift.live2d import _reclaim_accessory_background_segments
+    h = w = 400
+    lum = np.full((h, w), 195.0, np.float32)          # sky
+    bg_m = np.ones((h, w), bool)
+    acc_m = np.zeros((h, w), bool)
+    acc_m[10:300, 340:360] = True                     # seeded chain
+    lum[acc_m] = 110.0
+    hair_m = np.zeros((h, w), bool)
+    hair_m[90:150, 90:210] = True                     # hair mass
+    lum[hair_m] = 35.0
+    body_m = np.zeros((h, w), bool)
+    body_m[300:400, 70:230] = True
+    body_m[200:300, 107:125] = True  # shoulder beside far chain
+    lum[body_m] = 55.0
+    lum[200:300, 107:125] = 170.0   # pale collar beside chain
+
+    def links(x, y0, y1, value):
+        m = np.zeros((h, w), bool)
+        for y in range(y0, y1, 18):
+            m[y:y + 5, x:x + 11] = True
+        m[y0:y1, x + 5] = True
+        lum[m] = value
+        return m
+
+    far = links(96, 146, 240, 135.0)      # touches hair: contact
+    top = links(96, 10, 70, 125.0)        # collinear, touches nil
+    # parallel rope at x~253: weak bar, strict-core link segments
+    lum[35:275, 247:259] = 160.0
+    rope = np.zeros((h, w), bool)
+    for y0 in (40, 130, 220):
+        rope |= links(248, y0, y0 + 50, 125.0)
+    decoy = links(36, 40, 140, 125.0)     # lone parallel segment
+    lum[320:361, 250:256] = 40.0          # dark bush stroke in the
+    # corridor extension past the rope's end: scenery, not bar
+    for m in (acc_m, hair_m, body_m):
+        bg_m &= ~m
+    by = {"background": _mk_part("background", bg_m),
+          "accessory": _mk_part("accessory", acc_m),
+          "body": _mk_part("body", body_m),
+          "hair_back": _mk_part("hair_back", hair_m)}
+    total0 = sum(p.mask.sum() for p in by.values())
+    _reclaim_accessory_background_segments(by, lum)
+    acc = by["accessory"].mask
+    assert acc[160, 101]                  # far chain (contact)
+    assert acc[20, 101]                   # top segment (collinear)
+    assert acc[60, 253]                   # rope segment core
+    assert acc[110, 253]                  # weak bar between segments
+    assert acc[200, 253]                  # bar past the last segment
+    assert by["background"].mask[60, 41]  # lone decoy stays scenery
+    assert by["background"].mask[340, 252]  # bush stroke: corridor
+    assert not acc[340, 252]              # overshoot returned
+    assert sum(p.mask.sum() for p in by.values()) == total0
+
+
+def test_detached_bright_island_in_hair_returns_to_background():
+    # a small bright component of a dark hair mask floating in
+    # sky (ringed only by background) is a sky gap between
+    # strands; a bright fragment touching the face and a dark
+    # detached strand against sky both stay hair
+    from layerlift.live2d import _return_sky_in_hair
+    h = w = 200
+    img = np.zeros((h, w, 4), np.uint8)
+    img[..., :3] = (100, 140, 175); img[..., 3] = 255     # sky
+    hair_m = np.zeros((h, w), bool)
+    hair_m[20:180, 90:180] = True                         # dark mass
+    img[20:180, 90:180, :3] = (10, 18, 28)
+    hair_m[40:48, 40:52] = True                           # sky island
+    img[40:48, 40:52, :3] = (105, 145, 178)
+    hair_m[150:158, 40:52] = True                         # dark strand
+    img[150:158, 40:52, :3] = (12, 20, 30)
+    face_m = np.zeros((h, w), bool)
+    face_m[90:150, 20:70] = True
+    img[90:150, 20:70, :3] = (200, 170, 150)
+    hair_m[100:108, 70:82] = True                         # bright, on face
+    img[100:108, 70:82, :3] = (190, 165, 145)
+    bg_m = np.ones((h, w), bool)
+    bg_m[hair_m | face_m] = False
+    by = {"background": _mk_part("background", bg_m),
+          "hair_front_01": _mk_part("hair_front_01", hair_m),
+          "face": _mk_part("face", face_m)}
+    lum = img[..., :3].astype(np.float32).mean(2)
+    total0 = sum(p.mask.sum() for p in by.values())
+    _return_sky_in_hair(by, img, lum)
+    assert by["background"].mask[44, 46]                  # island -> sky
+    assert not by["hair_front_01"].mask[44, 46]
+    assert by["hair_front_01"].mask[154, 46]              # dark strand stays
+    assert by["hair_front_01"].mask[104, 76]              # face fragment stays
+    assert by["hair_front_01"].mask[100, 130]             # mass stays
+    assert sum(p.mask.sum() for p in by.values()) == total0
+
+
+def test_eye_top_fragments_return_above_lash():
+    # detached iris/white components above the upper lash line
+    # are eyelid/bangs/forehead, not eye detail; a detached iris
+    # fragment below the lash line stays in the eye
+    from layerlift.live2d import _return_eye_top_fragments
+    h = w = 160
+    face_m = np.zeros((h, w), bool); face_m[30:140, 30:130] = True
+    hair_m = np.zeros((h, w), bool); hair_m[0:34, 0:160] = True
+    lash = np.zeros((h, w), bool); lash[60:64, 50:110] = True
+    iris = np.zeros((h, w), bool)
+    iris[64:84, 60:100] = True                            # main iris
+    iris[40:46, 96:112] = True                            # above lash, by hair
+    iris[90:96, 60:72] = True                             # below lash: stays
+    white = np.zeros((h, w), bool)
+    white[66:82, 50:60] = True                            # main white
+    white[44:50, 52:68] = True                            # above lash, on face
+    face_m &= ~(lash | iris | white)
+    by = {"face": _mk_part("face", face_m),
+          "hair_front_03": _mk_part("hair_front_03", hair_m)}
+    subs = {"lash_upper": lash, "iris": iris, "white": white}
+    total0 = sum(p.mask.sum() for p in by.values()) \
+        + sum(m.sum() for m in subs.values())
+    _return_eye_top_fragments(by, subs)
+    assert not subs["iris"][43, 104]                      # blob left iris
+    assert not subs["white"][47, 60]                      # patch left white
+    assert subs["iris"][74, 80] and subs["white"][74, 55]  # mains stay
+    assert subs["iris"][93, 66]                           # below-lash stays
+    moved = by["face"].mask[47, 60] or by["hair_front_03"].mask[47, 60]
+    assert moved
+    total1 = sum(p.mask.sum() for p in by.values()) \
+        + sum(m.sum() for m in subs.values())
+    assert total1 == total0
+
+
+def test_eye_top_eyelid_strip_goes_to_face_dark_strand_to_hair():
+    # a wide-thin area-filled strip above the lash, brighter than
+    # the hair around it, is the eyelid-shadow strip: it goes to
+    # face even when hair touches it most (separated from the
+    # rest of the eyelid by one strand).  A same-shaped strip at
+    # hair luminance is a painted strand and goes to hair.
+    from layerlift.live2d import _return_eye_top_fragments
+    h = w = 160
+    lum = np.full((h, w), 120.0, np.float32)              # skin
+    face_m = np.zeros((h, w), bool); face_m[30:140, 30:130] = True
+    hair_m = np.zeros((h, w), bool)
+    hair_m[34:52, 90:130] = True                          # pocket E
+    hair_m[34:52, 46:74] = True                           # pocket W
+    lum[hair_m] = 15.0
+    lash = np.zeros((h, w), bool); lash[60:64, 50:110] = True
+    iris = np.zeros((h, w), bool)
+    iris[64:84, 60:100] = True                            # main iris
+    iris[40:46, 96:112] = True                            # eyelid strip
+    lum[40:46, 96:112] = 45.0
+    iris[40:46, 52:68] = True                             # dark strand
+    lum[40:46, 52:68] = 16.0
+    hair_m &= ~iris
+    face_m &= ~(hair_m | lash | iris)
+    by = {"face": _mk_part("face", face_m),
+          "hair_front_03": _mk_part("hair_front_03", hair_m)}
+    subs = {"lash_upper": lash, "iris": iris}
+    total0 = sum(p.mask.sum() for p in by.values()) \
+        + sum(m.sum() for m in subs.values())
+    _return_eye_top_fragments(by, subs, lum)
+    assert by["face"].mask[43, 104]                       # eyelid -> face
+    assert not by["hair_front_03"].mask[43, 104]
+    assert by["hair_front_03"].mask[43, 60]              # strand -> hair
+    assert not by["face"].mask[43, 60]
+    assert subs["iris"][74, 80]                           # main stays
+    total1 = sum(p.mask.sum() for p in by.values()) \
+        + sum(m.sum() for m in subs.values())
+    assert total1 == total0
+
+
+def test_sky_wedge_in_dark_body_returns_white_sleeve_stays():
+    # the sky-return pass covered hair only, so a sky wedge the
+    # flood filed in a dark coat (body) swayed with the body.
+    # Dark body/skirt now get the same pixel rule, judged against
+    # the background colour (local ring or global median): sky
+    # matches, a white sleeve against sky matches neither.
+    from layerlift.live2d import _return_sky_in_hair
+    h = w = 200
+    img = np.zeros((h, w, 4), np.uint8)
+    img[..., :3] = (100, 140, 175); img[..., 3] = 255     # sky
+    body_m = np.zeros((h, w), bool)
+    body_m[60:190, 80:190] = True                         # dark coat
+    img[60:190, 80:190, :3] = (8, 14, 22)
+    body_m[30:60, 90:150] = True                          # sky wedge
+    img[30:60, 90:150, :3] = (104, 144, 178)
+    body_m[90:130, 150:190] = True                        # white sleeve
+    img[90:130, 150:190, :3] = (242, 240, 238)
+    bg_m = np.ones((h, w), bool)
+    bg_m[body_m] = False
+    by = {"background": _mk_part("background", bg_m),
+          "body": _mk_part("body", body_m)}
+    lum = img[..., :3].astype(np.float32).mean(2)
+    total0 = sum(p.mask.sum() for p in by.values())
+    _return_sky_in_hair(by, img, lum)
+    assert by["background"].mask[45, 120]                 # wedge -> sky
+    assert not by["body"].mask[45, 120]
+    assert by["body"].mask[110, 170]                      # sleeve stays
+    assert by["body"].mask[150, 110]                      # coat stays
+    assert sum(p.mask.sum() for p in by.values()) == total0
